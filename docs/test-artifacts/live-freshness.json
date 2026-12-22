@@ -1,0 +1,64 @@
+{
+  "ok": true,
+  "transport": "tdx-tcp (outbound only)",
+  "host": "121.36.248.138",
+  "port": 7709,
+  "connectMs": 574.4,
+  "uiPollIntervalMs": 15000,
+  "samplingIntervalSeconds": 15.0,
+  "first": {
+    "sampledAtLocal": "2026-12-22T12:12:24",
+    "marketPhase": "lunch_break",
+    "quote": {
+      "price": 36.31,
+      "changePct": 9.6648,
+      "fetchedAt": "2026-12-22T12:12:24",
+      "requestMs": 425.6
+    },
+    "intraday": {
+      "bars": 120,
+      "lastWallTime": "2026-12-22 11:29",
+      "lastClose": 36.31,
+      "requestMs": 28.2,
+      "quality": "LIVE"
+    },
+    "m5": {
+      "lastWallTime": "2026-12-22 11:25",
+      "lastClose": 36.31,
+      "requestMs": 13.3
+    },
+    "m1": {
+      "lastWallTime": "2026-12-22 11:29",
+      "lastClose": 36.31
+    }
+  },
+  "second": {
+    "sampledAtLocal": "2026-12-22T12:12:40",
+    "marketPhase": "lunch_break",
+    "quote": {
+      "price": 36.31,
+      "changePct": 9.6648,
+      "fetchedAt": "2026-12-22T12:12:40",
+      "requestMs": 14.5
+    },
+    "intraday": {
+      "bars": 120,
+      "lastWallTime": "2026-12-22 11:29",
+      "lastClose": 36.31,
+      "requestMs": 28.6,
+      "quality": "LIVE"
+    },
+    "m5": {
+      "lastWallTime": "2026-12-22 11:25",
+      "lastClose": 36.31,
+      "requestMs": 13.7
+    },
+    "m1": {
+      "lastWallTime": "2026-12-22 11:29",
+      "lastClose": 36.31
+    }
+  },
+  "fetchedAtAdvanced": true,
+  "intradayAdvanced": false,
+  "note": "During lunch break the last intraday minute must remain 11:29 (morning close) and no afternoon bar may appear; fetchedAt still advances because the poll itself is refreshed. During trading, lastWallTime should follow the current Shanghai minute."
+}

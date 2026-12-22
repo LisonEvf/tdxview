@@ -1,0 +1,15 @@
+{
+  "command": "python tools\\ingest_second_ticks.py CN.SH.600000 --date 2026-12-21 --dry-run",
+  "dryRun": {
+    "pages": 5,
+    "total": 4283,
+    "fetched": 4283
+  },
+  "tempRootWrite": {
+    "rows": 4283,
+    "comparedToSyncedSample": true,
+    "coreColumnsEqual": true,
+    "coreColumns": "instrument_id,market_key,trade_date,event_at,event_time_raw,time_basis,seq_in_day,seq_basis,row_ordinal,price,volume,volume_unit,volume_multiplier,volume_shares,side,side_raw,trade_count,source_protocol,quality,extra",
+    "note": "batch_id/observed_at differ because the partition was re-fetched; temp root was removed after comparison"
+  }
+}
