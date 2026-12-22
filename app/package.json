@@ -1,0 +1,75 @@
+{
+  "name": "tdxview",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TDXView — 本地行情研究与 Qlib Alpha158 因子工作台",
+  "author": "TDXView",
+  "license": "MIT",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "postinstall": "node scripts/ensure-electron.cjs",
+    "dev": "concurrently -k -s first \"vite --host 127.0.0.1 --port 5173 --strictPort\" \"wait-on http://127.0.0.1:5173 && cross-env TDXVIEW_DEV_URL=http://127.0.0.1:5173 node scripts/launch-electron.cjs\"",
+    "build": "vite build",
+    "start": "npm run build && node scripts/launch-electron.cjs",
+    "preview": "vite preview --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node scripts/unit-tests.cjs",
+    "test:worker": "python -m unittest discover -s worker/tests -p \"test_*.py\" -v",
+    "test:e2e": "npm run build && node scripts/e2e-smoke.cjs",
+    "dist": "npm run build && electron-builder --win dir",
+    "dist:portable": "npm run build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "lightweight-charts": "5.4.0",
+    "lucide-react": "1.94.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "5.1.1",
+    "concurrently": "9.2.1",
+    "cross-env": "10.1.0",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "wait-on": "9.5.1"
+  },
+  "build": {
+    "appId": "com.tdxview.desktop",
+    "productName": "TDXView",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "worker/**/*",
+      "!worker/tests/**",
+      "!worker/__pycache__/**",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "worker/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../data/warehouse/2026_12_parquet",
+        "to": "data/warehouse/2026_12_parquet",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "TDXView-${version}-${arch}.${ext}"
+    }
+  }
+}
