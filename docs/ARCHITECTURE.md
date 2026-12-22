@@ -117,11 +117,11 @@
 
 ### 3.1 组件
 
-- `TopBar`：品牌、标的搜索、主导航、数据状态胶囊（`本地快照` ↔ `实时行情` 的 `aria-pressed` 按钮）、快照、设置、窗口控制。
-- `IconRail` + `WatchlistPanel`：自选 + 7 个截面榜（涨幅、跌幅、涨速、5分钟涨幅、成交额、换手率、振幅，各取前 100 只）；列头/行指标随榜单变化，点击行切换图表标的，星标加入自选。
+- `TopBar`：品牌、标的搜索、唯一的主导航（`图表 / 因子库 / 因子轮动 / 自动研究 / AI 研究`，共 5 项，`aria-current="page"` 标出当前项）、数据状态胶囊（`本地快照` ↔ `实时行情` 的 `aria-pressed` 按钮）、快照、设置、窗口控制。主导航的 key/文案来自 `src/lib/navigation.ts` 的 `PRIMARY_NAV`；`策略测试` / `数据仓库` 是图表工作区的底部研究面板，只由 `BottomDock` 页签切换，不再重复出现在顶栏。
+- `WatchlistPanel`：自选 + 7 个截面榜（涨幅、跌幅、涨速、5分钟涨幅、成交额、换手率、振幅，各取前 100 只）；标题下的 8 个页签（`LEFT_PANEL_TABS`）是列表类型的唯一切换器，列头/行指标随榜单变化，点击行切换图表标的，星标加入自选。原左侧 `IconRail` 已删除：它的 8 个列表按钮与这里重复，因子/数据/设置三个按钮与 `TopBar` 重复。
 - `ChartToolbar` + `ExpressionMenu` + `ChartPanel` + `TradingChart`：周期（含 `分时`）、4 种图表样式、指标弹层、Qlib 表达式图层管理、画图工具与图例。
 - `RightSidebar`：报价统计、52 周区间、单标的 Qlib 因子快照。
-- `BottomDock`：因子速览、策略测试、数据仓库三个页签。
+- `BottomDock`：因子速览、策略测试、数据仓库三个页签（`DOCK_TABS`，`data-dock-tab` 标出 key）。因子速览里的 6 张分类卡片、右栏的 8 张因子卡片、策略测试的「查看当前因子」是带因子 ID 的上下文深链，不属于主/次导航。
 - `SearchModal`、`FactorLabModal`、`FactorRotationModal`、`ResearchModal`、`AgentModal`、`LlmSettingsModal`、`SettingsModal`。
 - `FactorRotationModal`：参数面板、滚动 IC / 滚动 ICIR 双图（16 个候选可点图例显隐）、轮动净值、48 期调仓记录和方法说明。
 - `ResearchModal`：自动研究参数、研究台账历史、轮次摘要、候选表（点击展开逐项 gate 与留出回测）、时间切分和方法展示；首次打开自动跑默认一轮，顶部导航 key 为 `research`。

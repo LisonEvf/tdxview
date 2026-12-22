@@ -205,6 +205,7 @@ data/warehouse/2026_12_parquet（只读历史仓库）
 | [因子轮动与 AI 因子研究员](docs/AGENT_AND_ROTATION.md) | 滚动 IC / ICIR、错位回测、Agent 工具与模型设置 |
 | [自动研究](docs/AUTO_RESEARCH.md) | 时间切分、候选生成、硬闸门、留出回测与研究台账 |
 | [实时行情（可选）](docs/LIVE_MARKET.md) | 开关、覆盖范围、协议、字段与已知限制 |
+| [导航盘点与收敛](docs/NAVIGATION.md) | 去重前后的入口清单、单一导航注册表与复测断言 |
 
 ## 边界与风险
 
