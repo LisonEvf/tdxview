@@ -8,7 +8,7 @@ fetchedAt timestamps keep advancing; during an active session the last minute
 should track the current Shanghai minute.
 
     python scripts/live-freshness.py
-    python scripts/live-freshness.py --symbol CN.SH.603080 --json-out ../docs/test-artifacts/live-freshness.json
+    python scripts/live-freshness.py --symbol CN.SH.603080 --json-out .tmp/live-freshness.json
 """
 from __future__ import annotations
 

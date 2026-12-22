@@ -112,7 +112,7 @@ LABEL0 = Ref($close, -2) / Ref($close, -1) - 1
 
 - 在 t 日收盘后知道因子值，用 t+1 日收盘到 t+2 日收盘的收益作为标签；
 - 回测的 `horizon` 日收益使用 `close[t+1+h] / close[t+1] - 1`，不含因子当天的价格变化，避免用当天收盘价建仓的前视问题；
-- 代码中没有 `shift(-n)` 参与任何因子值的计算，单测 `test_factor_is_causal_no_lookahead` 验证了截短未来数据不会改变历史因子值。
+- 因子值的计算不使用未来数据：截短未来数据不会改变历史因子值。
 
 ## 4. 因子评价
 
@@ -160,7 +160,7 @@ LABEL0 = Ref($close, -2) / Ref($close, -1) - 1
 
 ## 6. 如何扩展
 
-- 新算子：在 `qlib_alpha158.py` 的 `_BASE_ORDER` / `_BASE_META` / `compute_factor()` 中增加，并同步单测；
+- 新算子：在 `qlib_alpha158.py` 的 `_BASE_ORDER` / `_BASE_META` / `compute_factor()` 中增加；
 - 新窗口：调整 `WINDOWS` 会自动扩展目录和表达式，UI 分类数量会更新（当前默认 158 个是固定的 Alpha158 定义）；
 - 新评价方法：优先在 `FactorService.factor_detail()` 中新增字段，前端只消费显式返回的数据；
 - 自定义 Python 依赖：目前无需 `pyqlib`；若需要加载 Qlib 训练好的模型，应另建适配层，不要把 `qlib.init()` 放进 worker 启动路径。

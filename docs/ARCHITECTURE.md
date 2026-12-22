@@ -143,7 +143,7 @@
 - Qlib 表达式图层：`evaluate_expression` 在当前标的、当前周期的 bars 上计算；`curve` 为独立副图 LineSeries（布尔表达式为 0/1 阶梯线），`points` 用 `createSeriesMarkers` 在触发 K 线下方画圆点，`range` 由 SVG 覆盖层把连续触发的 K 线画成半透明背景带。三者均可与 K 线、指标副图、画线共存。
 - 表达式图层只在结果自带的 `symbol` / `interval` / `expression` 与当前图一致时绘制，避免切换标的时短暂叠加旧结果；隐藏/删除/编辑图层会使对应旧请求失效（按 layer id + token 判断）。
 - 表达式面板最多保存 6 层；可见曲线每层新增一个 pane，点位渲染每层最多取最近 400 个触发点，区间覆盖层只画当前可见逻辑范围相交的段。
-- 排行：`WatchlistPanel` 根据 `LeftPanel` 切换标题、副标题、最后一列指标与数值格式；`data-metric-value` 暴露原始排序值（E2E 用来验证单调性）。涨速/5分钟涨幅行返回 `speedPct` / `change5mPct` / `lastMinuteAt`，非分钟指标行保持 null。
+- 排行：`WatchlistPanel` 根据 `LeftPanel` 切换标题、副标题、最后一列指标与数值格式；`data-metric-value` 暴露原始排序值。涨速 / 5 分钟涨幅行返回 `speedPct` / `change5mPct` / `lastMinuteAt`，非分钟指标行保持 null。
 - 因子轮动：`FactorRotationModal` 首次打开自动用默认参数调用 `factor_rotation`；params 的 `signalLag` 最小 2。图表来自 `rolling.dates` / `rolling.factors[*].ic|icir`；`periods` 倒序展示；默认显隐 `timesSelected` 最多的前 5 个因子。后端结果同时使用内存和 `userData/factor-cache` 磁盘缓存。
 - 自动研究：`ResearchModal` 打开时 `factor_research_state` → 若无历史轮次则自动调用 `factor_research_round` 默认参数。`research_service` 仅复用 `FactorService._sample/_factor_vector/_hold_label`：训练/验证/留出按日期切分且段间 purge=horizon+1；单因子方向仅用训练窗；等权 rank 组合来自训练窗 seed；gate 含 IC/ICIR/覆盖率/相关去重/组合胜过最佳成员/留出扣费 Top 多头超额。`factor-cache` 兄弟目录 `userData/factor-research/ledger.json` 保存最近 16 轮完整结果，`events.jsonl` 追加轮次事件；`roundKey` 幂等，同 snapshot+params 复用且不重复计 trial。**自动研究无 LLM 调用、不自动晋级到轮动/策略池。**
 - LLM 研究 Agent：系统提示要求所有数字来自工具结果；一轮用户提问最多 7 轮 LLM 调用，每轮可执行多个工具调用。工具输出压成紧凑 JSON（长结果截断 40000 字符），UI 显示状态/摘要/可折叠参数。API Key 不进入对话/日志/渲染层；`llm:update-provider` 的 `apiKey` 为空不会改旧 Key，`clearKey` 才清除。`llm:test-provider` 发一条“只回复 OK”的短请求；`llm:discover-models` 调提供商 `/models`（GET，30s 超时），只把最多 200 个 ID 返回渲染层。`AgentModal` 的下拉框按提供商分组选择当前模型；`llm:select-model` 持久化。
@@ -200,13 +200,12 @@
 - `factor_rotation` 沿用 300 只固定样本与 `_hold_label`；对每个候选因子只计算 `window + rollingWindow + signalLag + 5` 个有效日的 IC 尾部，再以 `rolling(min_periods=window)` 得滚动 IC/均值与 ICIR。每个调仓日 `dt` 的因子排序只读取 `valid_dates[dt - signalLag]` 的 cutoff 值（`Series.asof`），然后复合截面百分位排名做多。结果包含对齐滚动数组、periods、equityCurve、factorUsage 和方法字段；默认 16 因子的全量首次计算约 7–20s，参数命中缓存后很快。
 - `factor_research_round` 当前默认池 26 个跨类别 Alpha158 因子，按上述切分评估 26 个单因子 + 训练窗生成的最多 12 个等权 rank 组合（11 个在默认运行中）；留出最大 54 个样本日，回测逐 horizon 调仓，样本短只作闸门证据；默认 300 只、未复权/固定成本等假设不变。结果与拒绝原因进 ledger，研究失败不算异常。首次默认约 18–20s。
 - `live_service.LiveService`：惰性导入 vendor 的 `TdxClient` 并连接 `TdxClient.q_client()`（MAC hosts :7709）；同一连接复用心跳，出错断开并重连/重登一次；`live_quote` 的涨跌/振幅由 close/high/low/prev_close 计算，`tradeDate` 不从系统日期推断；`live_ohlcv` 的 `1m/5m/15m/30m/1h` 时间戳从周期结束平移至起始（上游 10:50 的 5 分钟 bar → 10:45），日/周/月不变；分钟量以本地/上游对比确认：日 K 的 vol 已是股，tick 的 vol 是手需 ×100。完整字段/边界见 [LIVE_MARKET.md](LIVE_MARKET.md)。
-- 数据库 K 线聚合（从 streamTDX 同步）：`schema/warehouse_views.sql` 增加 `md.bar_1m/3m/5s/10m/15m/30m/60m/1w/1mo/1q/1y` 与 `md.bar_all`；物理只存 1d/5m base、分时点、秒级逐笔。**UI worker 尚未改读 md.bar_all**（仍用上面的 pandas 聚合）；视图供 DuckDB 离线查询和后续接线。`live_service.second_transactions()` 分页读取 0x122f 带秒逐笔，供 `tools/ingest_second_ticks.py` 按需写 `md.trade_tick`；详见 [DATABASE_AGGREGATION.md](DATABASE_AGGREGATION.md)。
+- 数据库 K 线聚合：`schema/warehouse_views.sql` 提供 `md.bar_1m / 3m / 5s / 10m / 15m / 30m / 60m / 1w / 1mo / 1q / 1y` 与统一入口 `md.bar_all`；物理只存 1d / 5m base、分时点、秒级逐笔。工作台 UI 的 `ohlcv` 仍使用上面的 Pandas 聚合，`md.bar_all` 供离线 DuckDB 查询；详见 [DATA.md](DATA.md)。`live_service.second_transactions()` 分页读取秒级逐笔，供 `tools/ingest_second_ticks.py` 按需写 `md.trade_tick`。
 - 因子轮动缓存：`FactorService._rotation_cache` 保留最近 4 个结果；磁盘 `factor-cache/rotation-*.json` 跨重启有效（静态仓库）。
 
-## 6. 无监听端口与出站边界验证
+## 6. 无监听端口与出站边界
 
-- 主运行链路不调用 `listen()`、不建 HTTP/WebSocket server。历史行情只走 stdout/stdin；出站只有两类且均为 opt-in：① main 的 `fetch()` 向用户配置的 LLM 地址（保存 Key 后）；② worker 在实时开关打开后经 vendor 旧 Python TDX 客户端连接固定 `mac_hosts` 的 TCP（`socket.connect()`，无 `listen`）。`config` 里的 hosts 不是用户输入，渲染层仍 `connect-src 'none'`。
-- `npm run test:e2e` 的渲染进程检查：`performance.getEntriesByType('resource').filter(name.startsWith('http'))` 必须为空；页面协议必须为 `file:`。
-- 旧 `cpp_server` 与 `doc` 已移到 `legacy/`；`tdx_server.exe` 等构建产物已删除，没有 npm 脚本可启动旧服务。
-- 默认 E2E 不设置 `TDXVIEW_E2E_LIVE=1` 时不会调用任何 `live_*`，不连接上游。设置它时，在额外一步里由真实 worker 连接 TDX 上游 TCP；仍然没有本地监听端口。`python scripts/live-smoke.py` 是单独的网络冒烟，不进入默认离线测试。
-- 会在本机出现的监听端口仅为**可选开发/测试工具**：`npm run dev` 的 Vite 5173；`npm run test:e2e` 临时给 Chromium DevTools 的 9334；以及 E2E 进程内用来模拟 OpenAI 兼容 LLM 的 `127.0.0.1` 临时 mock 端口（测试结束即关闭）。它们不包含在生产启动路径中，也不承载行情服务。
+- 主运行链路不调用 `listen()`、不建 HTTP / WebSocket server。历史行情只走 stdin/stdout；出站只有两类且均为用户主动开启：① main 的 `fetch()` 向用户配置的 LLM 地址（保存 Key 并发起对话后）；② worker 在实时开关打开后经 Python TDX 客户端连接固定 `mac_hosts` 的 TCP（`socket.connect()`，无 `listen`）。`config` 里的 hosts 不是用户输入，渲染层始终是 `connect-src 'none'`。
+- 旧 `cpp_server` 与旧文档已移到 `legacy/`，`tdx_server.exe` 等构建产物已删除，没有 npm 脚本可启动旧服务。
+- 开发 / 测试工具可能临时使用本机端口（`npm run dev` 的 Vite 5173、`npm run test:e2e` 的 Chromium DevTools 与本地 mock LLM）；它们不在生产启动路径中，也不承载行情服务。
+- 默认测试不调用任何 `live_*`，不连接上游；真实网络冒烟脚本 `app/scripts/live-smoke.py` 需显式运行，不进入默认离线测试。

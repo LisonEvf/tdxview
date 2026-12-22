@@ -89,7 +89,7 @@ $close > Mean($close, 20) & $volume > Mean($volume, 5)        # 会被解析成�
 | `Corr(x, y, n)`、`Cov(x, y, n)` | 滚动相关/协方差 |
 | `Mad(x, n)` | 滚动平均绝对离差 |
 
-窗口参数必须是常量正整数（也支持 Qlib 的 `n=0` 扩展窗口；EMA 支持 `0<n<1` 作为 alpha）。`Skew` 的窗口需 ≥3、`Kurt` 需 ≥4。滚动窗口统一采用 Qlib 的 `min_periods=1` 语义；函数表达式的结果与 `qlib_alpha158.py` 中对应因子（如 `Mean($close,20)/$close` 对 `MA20`、`Slope($close,20)/$close` 对 `BETA20`）有逐值单测对照。
+窗口参数必须是常量正整数（也支持 Qlib 的 `n=0` 扩展窗口；EMA 支持 `0<n<1` 作为 alpha）。`Skew` 的窗口需 ≥3、`Kurt` 需 ≥4。滚动窗口统一采用 Qlib 的 `min_periods=1` 语义；函数表达式的结果与 `qlib_alpha158.py` 中对应因子（如 `Mean($close,20)/$close` 对 `MA20`、`Slope($close,20)/$close` 对 `BETA20`）逐值一致。
 
 ### 2.5 示例
 
@@ -128,7 +128,7 @@ Ref($close, -1) > $close
 
 ## 4. Worker 接口
 
-`evaluate_expression` 已加入 Electron 主进程白名单与 worker 分发：
+`evaluate_expression` 由 Electron 主进程白名单转发给 worker：
 
 ```json
 {"method":"evaluate_expression","params":{"symbol":"CN.SH.600519","interval":"1D","expression":"(ROC20 > 1.05) & (RSQR20 > 0.7)"}}
@@ -157,7 +157,7 @@ Ref($close, -1) > $close
 
 - 解析使用 Python `ast.parse` + 手写 AST 求值；**不使用 `eval/exec`**，不允许属性访问、下标、lambda、推导式、关键字参数、import、文件或网络访问。未知字段、未知算子、未知标识符、超长表达式（>1000 字符）或过多语法节点（>600）会直接报错。
 - 只对当前图表的单标的 bars 计算；不支持跨标的变量、数据下载、自定义函数定义、赋值、循环、字符串操作、`$close@5min` 跨周期字段等。
-- 支持的是 Qlib 表达式的一个**透明子集**，不是完整 Qlib 表达式运行时的逐字节等价实现；`qlib_alpha158.py` 和 `qlib_expression.py` 有对照测试（46 项 worker 测试）。
+- 支持的是 Qlib 表达式的一个**透明子集**，不是完整 Qlib 表达式运行时的逐字节等价实现；`qlib_alpha158.py` 和 `qlib_expression.py` 的对应公式有逐值对照。
 - 分钟线的原始 `amount` 为空，因此 `$amount` / `$vwap` 及依赖它们的表达式的对应值会是 NaN，并给出 warning；分钟 `$volume` 已按手→股换算。
 - 内置 Alpha158 因子 ID 用在非日线周期时是“同公式周期化”结果，界面的响应 `warnings` 和状态提示会明确说明。
 - `Ref(x, -n)`、`Delta(x, -n)` 使用未来数据会显示未来引用警示，但本功能不阻止研究用途；不要把它们直接当作交易信号。

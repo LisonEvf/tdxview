@@ -140,9 +140,9 @@ QTLU20, RSV20, RANK20, MA20, WVMA20, VSTD20, KMID, KLEN
 - 渲染进程 CSP 仍是 `connect-src 'none'`，渲染层没有任意网络能力；所有 LLM 网络调用都集中在主进程 `callLlm()`。
 - 默认不配置 API Key 时，本功能保持未配置状态，不会发起任何外部请求。
 
-### 2.2 模型配置：参考 DSH 的模型设置
+### 2.2 模型提供商设置
 
-参考 DSH 模型页把“提供商资料 / 凭据 / 模型列表 / 当前模型”拆开管理，而不是只有一个全局 Base URL + Model。入口：**`AI 研究` → 右侧 `模型连接` → `管理模型提供商`**（原生 `<dialog>`，支持 Esc / 点击遮罩关闭，焦点由浏览器管理）。
+模型设置把「提供商资料 / 凭据 / 模型列表 / 当前模型」拆开管理，而不是只有一个全局 Base URL + Model。入口：**`AI 研究` → 右侧 `模型连接` → `管理模型提供商`**（原生 `<dialog>`，支持 Esc / 点击遮罩关闭，焦点由浏览器管理）。
 
 ![模型提供商设置：多提供商、只写 Key、模型列表与当前模型切换](screenshots/llm-provider-settings.png)
 
@@ -153,7 +153,7 @@ QTLU20, RSV20, RANK20, MA20, WVMA20, VSTD20, KMID, KLEN
 | 显示名称 | 用户可改，例如“公司网关 / Kimi” |
 | Provider ID | 小写字母开头，1–32 位 `a-z 0-9 . _ -`；**创建后不可改**；请求/凭据/当前模型引用都用它 |
 | Base URL | OpenAI 兼容根地址，如 `https://api.deepseek.com`、`https://api.openai.com/v1`；可粘贴到 `/chat/completions`，后端会自动去掉该后缀；仅允许 HTTPS 或 localhost/127.0.0.1 HTTP；URL 禁止内嵌账号密码 |
-| API 协议 | 当前客户端只实现 **OpenAI Chat Completions**（界面只读）。DSH 的 OpenAI Responses / Anthropic Messages / Gemini 原生协议尚未加入适配层；这些服务可经支持 OpenAI Chat 的网关接入 |
+| API 协议 | 当前客户端只实现 **OpenAI Chat Completions**（界面只读）。OpenAI Responses / Anthropic Messages / Gemini 原生协议尚未加入适配层；这些服务可经支持 OpenAI Chat 的网关接入 |
 | API Key 环境变量 | 可选后备，如 `DEEPSEEK_API_KEY`；主进程从当前环境读取，界面只显示是否检测到，不显示值 |
 | 模型列表 | 每行/逗号一个模型 ID，单个提供商最多 50 个；可手动填写或 `获取可用模型` |
 
@@ -166,7 +166,7 @@ QTLU20, RSV20, RANK20, MA20, WVMA20, VSTD20, KMID, KLEN
 
 #### 凭据（只写）
 
-- `llm:get-config` 只返回公开视图：`hasStoredKey`、`hasEnvKey`、`keySource`（`stored` / `env` / `none`）、`keyMasked`、`secureStorage`，**不返回 Key**。有保存 Key 时显示 DSH 风格脱敏预览（≥17 字符显示前 5 与后 4，如 `sk-ab…9xyz`；较短则全为圆点）。
+- `llm:get-config` 只返回公开视图：`hasStoredKey`、`hasEnvKey`、`keySource`（`stored` / `env` / `none`）、`keyMasked`、`secureStorage`，**不返回 Key**。有保存 Key 时显示脱敏预览（≥17 字符显示前 5 与后 4，如 `sk-ab…9xyz`；较短则全为圆点）。
 - 有已保存 Key 时，界面默认只显示预览以及 `更换 API Key` / `清除 API Key` 按钮；点更换才出现密码输入框（可临时点眼睛显示当前输入；`aria-pressed` 表示显示状态）；清空输入或取消更换保留旧 Key；清除后需 `保存提供商` 才生效。**再次保存其他字段不会改动旧 Key**（只有显式提交新的非空 Key 或 `clearKey` 才变更）。
 - 凭据优先规则：**已保存 Key > `apiKeyEnv` 指定的环境变量 > 无可发布凭据**。清除了保存 Key 后，如果环境变量仍有值，界面/凭据状态会显示 `env`，仍可使用。
 - 存储：`userData/llm-config.json`（v2）。每个提供商的 Key 在系统 `safeStorage` 可用时加密后存；不可用时存为本机 base64 并由界面提示。Key 不写日志、不进 localStorage、不通过 IPC 返回渲染层；目前没有 Keychain 等额外存储。
@@ -240,14 +240,6 @@ Agent 的“研究结论”不是财务建议；任何选股/因子使用建议�
 - 对 LLM 返回做字段白名单化（content/tool_calls/usage/model/latency）；错误只取 provider 的 message 并限长；请求超时 120 秒、模型发现 30 秒。
 - 主进程仅允许 `llm:chat` 发送 `messages`（≤120 条）、`tools`（≤20 个函数定义）、temperature；不带上配置中的 Key 到日志/返回体。`llm:discover-models` 只发 GET `/models` 并返回最多 200 个模型 ID；`llm:test-provider` 只发一条短消息。
 - 无法保证第三方 LLM 服务如何保存用户输入；不要把不该发送的敏感数据写进提问。对话中可能包含本地行情的因子/回测摘要。
-- E2E 用 **本机 127.0.0.1 的 mock OpenAI 兼容服务**（`POST /chat/completions` 和 `GET /v1/models`）验证提供商编辑、只写 Key、模型发现、切换/删除、更换/清除 Key 和工具调用循环；不向外部 LLM 发送请求，也不需要真实 API Key。截图中的 `deepseek` 被临时指向 mock，`mock-lab / mock-alpha / mock-beta` 是测试提供商与模型；E2E 结束前清除了测试 Key。
+- 应用不附带任何 API Key，也不会向未配置的提供商发送请求。截图中的 `mock-lab / mock-alpha / mock-beta` 是端到端测试使用的本地 mock 提供商与模型，不是内置服务。
 
 源码：[AgentModal.tsx](../app/src/components/AgentModal.tsx)、[agentTools.ts](../app/src/lib/agentTools.ts)、[main.cjs](../app/electron/main.cjs)（LLM IPC）、[preload.cjs](../app/electron/preload.cjs)。
-
----
-
-## 3. 相关验证
-
-- `npm run test:worker`：**46 项通过**，覆盖滚动 IC cutoff 选择、`signalLag` 强制 ≥2、equity 复利恒等式、参数/候选校验、自动研究切分/闸门/台账、实时字段映射/失败回退、午休占位标签等；详见 [TESTING.md](TESTING.md)。
-- `npm run test:e2e`：E2E 打开 `因子轮动`，等待默认 16 因子轮动结果并验证指标卡、48 行调仓记录、16 个图例、5 条默认显示曲线；再用本机 mock LLM 在 `AI 研究` 中编辑 DeepSeek 提供商（Base URL 指向 mock）、保存并测试 Key、发送问题，真实走通 `LLM → tool_call(search_factors) → worker → tool 结果 → 最终回答` 两次请求；随后 **添加自定义提供商 → 保存 → 获取 2 个可用模型 → 勾选并保存 → 切换到 `mock-alpha` → 删除并回退 → 更换 API Key → 清除 API Key**。验证 `getConfig` 返回 2 个提供商、`keyMasked` 已脱敏且 `test-key-not-real` 不出现在渲染层配置；另外打开 `自动研究`，断言默认 37 个候选、0 个通过闸门、逐项 check 与留出回测、同参数复用不重复计 trial；结果 0 未捕获异常、0 renderer HTTP 资源，共 20 张过程截图。可选 `TDXVIEW_E2E_LIVE=1` 会再验证真实 TDX 上游并多截一张实时图；详见 [LIVE_MARKET.md](LIVE_MARKET.md)。
-- 该 mock 服务只监听 `127.0.0.1` 的临时端口，仅 E2E 生命周期内存在，不属于产品服务。
