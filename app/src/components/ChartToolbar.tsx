@@ -4,7 +4,6 @@ import {
   ChartCandlestick,
   Check,
   ChevronDown,
-  FlaskConical,
   RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -72,7 +71,6 @@ interface ChartToolbarProps {
   customTemplates: IndicatorTemplate[];
   onSaveTemplate: () => void;
   onDeleteTemplate: (id: string) => void;
-  onOpenFactor: () => void;
   symbol: string;
   expressionLayers: ExpressionLayer[];
   expressionEvaluations: Record<string, ExpressionEvaluationState>;
@@ -99,7 +97,6 @@ export function ChartToolbar({
   customTemplates,
   onSaveTemplate,
   onDeleteTemplate,
-  onOpenFactor,
   symbol,
   expressionLayers,
   expressionEvaluations,
@@ -326,12 +323,6 @@ export function ChartToolbar({
       )}
 
       <div className="tb-spacer" />
-
-      <button className="tb-button tb-factor-shortcut" onClick={onOpenFactor} title="打开内置 Qlib Alpha158 因子实验室">
-        <FlaskConical size={14} />
-        <span>Qlib 因子</span>
-        <span className="tb-factor-count">158</span>
-      </button>
 
       {openMenu === 'indicators' && interval !== 'intraday' && (
         <div className="indicator-menu" role="dialog" aria-label="技术指标">

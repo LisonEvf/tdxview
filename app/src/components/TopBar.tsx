@@ -3,7 +3,6 @@ import {
   Bell,
   Bot,
   Camera,
-  Database,
   FlaskConical,
   Microscope,
   Minus,
@@ -13,20 +12,19 @@ import {
   X,
 } from 'lucide-react';
 import type { Health, SymbolItem } from '../types';
-
-export type NavKey = 'chart' | 'factor' | 'rotation' | 'research' | 'agent' | 'strategy' | 'data';
+import { PRIMARY_NAV, type PrimaryNavKey } from '../lib/navigation';
 
 interface TopBarProps {
   health: Health | null;
   quote: SymbolItem | null;
-  activeNav: NavKey;
+  activeNav: PrimaryNavKey;
   liveMode: boolean;
   liveState: 'idle' | 'connecting' | 'live' | 'error';
   liveUpdatedAt: string | null;
   liveError: string | null;
   onToggleLive: () => void;
   maximized: boolean;
-  onNavigate: (key: NavKey) => void;
+  onNavigate: (key: PrimaryNavKey) => void;
   onOpenSearch: () => void;
   onScreenshot: () => void;
   alertCount: number;
@@ -37,15 +35,15 @@ interface TopBarProps {
   onClose: () => void;
 }
 
-const NAVS: { key: NavKey; label: string; icon: React.ReactNode }[] = [
-  { key: 'chart', label: '图表', icon: null },
-  { key: 'factor', label: '因子库', icon: <FlaskConical size={13} strokeWidth={1.8} /> },
-  { key: 'rotation', label: '因子轮动', icon: <Activity size={13} strokeWidth={1.8} /> },
-  { key: 'research', label: '自动研究', icon: <Microscope size={13} strokeWidth={1.8} /> },
-  { key: 'agent', label: 'AI 研究', icon: <Bot size={13} strokeWidth={1.8} /> },
-  { key: 'strategy', label: '策略测试', icon: null },
-  { key: 'data', label: '数据', icon: <Database size={13} strokeWidth={1.8} /> },
-];
+// Icons are presentation only; keys + labels come from the shared registry so
+// the TopBar cannot drift from the navigation contract.
+const NAV_ICONS: Record<PrimaryNavKey, React.ReactNode> = {
+  chart: null,
+  factor: <FlaskConical size={13} strokeWidth={1.8} />,
+  rotation: <Activity size={13} strokeWidth={1.8} />,
+  research: <Microscope size={13} strokeWidth={1.8} />,
+  agent: <Bot size={13} strokeWidth={1.8} />,
+};
 
 export function TopBar({
   health,
@@ -115,13 +113,16 @@ export function TopBar({
       </button>
 
       <nav className="topnav" aria-label="主导航">
-        {NAVS.map((item) => (
+        {PRIMARY_NAV.map((item) => (
           <button
             key={item.key}
+            type="button"
             className={`topnav-item ${activeNav === item.key ? 'active' : ''}`}
             onClick={() => onNavigate(item.key)}
+            aria-current={activeNav === item.key ? 'page' : undefined}
+            data-nav-key={item.key}
           >
-            {item.icon}
+            {NAV_ICONS[item.key]}
             {item.label}
           </button>
         ))}

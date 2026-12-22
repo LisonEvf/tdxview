@@ -1,6 +1,7 @@
 import { Plus, RefreshCw, Search, Star } from 'lucide-react';
 import type { LeftPanel, SymbolItem } from '../types';
 import { fmtCompact, fmtPct, fmtPrice, marketClass, marketLabel, signClass } from '../lib/format';
+import { LEFT_PANEL_TABS } from '../lib/navigation';
 
 interface WatchlistPanelProps {
   panel: LeftPanel;
@@ -95,17 +96,6 @@ const PANEL_COPY: Record<LeftPanel, PanelMeta> = {
   },
 };
 
-const PANEL_TABS: { key: LeftPanel; label: string }[] = [
-  { key: 'watchlist', label: '自选' },
-  { key: 'gainers', label: '涨幅' },
-  { key: 'losers', label: '跌幅' },
-  { key: 'speed', label: '涨速' },
-  { key: 'gain5m', label: '5分涨幅' },
-  { key: 'hot', label: '成交额' },
-  { key: 'turnover', label: '换手' },
-  { key: 'amplitude', label: '振幅' },
-];
-
 function SkeletonRows() {
   return (
     <div className="wl-skeleton" aria-hidden="true">
@@ -167,7 +157,7 @@ export function WatchlistPanel({
       </div>
 
       <div className="wl-mini-tabs" role="tablist" aria-label="列表类型">
-        {PANEL_TABS.map(({ key, label }) => (
+        {LEFT_PANEL_TABS.map(({ key, label }) => (
           <button
             key={key}
             role="tab"

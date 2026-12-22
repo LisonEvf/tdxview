@@ -1,4 +1,4 @@
-import { ChevronRight, FlaskConical } from 'lucide-react';
+import { FlaskConical } from 'lucide-react';
 import type { FactorSnapshot, Health, SymbolItem } from '../types';
 import { fmtAmount, fmtCompact, fmtFactorValue, fmtPct, fmtPrice, fmtVolume, marketClass, marketLabel, signClass } from '../lib/format';
 import { Sparkline } from './Charts';
@@ -142,9 +142,6 @@ export function RightSidebar({
                 <span className="rs-factor-heading">
                   <FlaskConical size={14} /> Qlib Alpha158 因子快照
                 </span>
-                <button className="rs-link" onClick={() => onOpenFactor()}>
-                  因子实验室 <ChevronRight size={12} />
-                </button>
               </div>
               <p className="rs-factor-desc">
                 {quote.live

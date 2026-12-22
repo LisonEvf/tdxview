@@ -1,5 +1,6 @@
 import { ArrowUpRight, ChevronDown, ChevronUp, Database, FlaskConical, Play } from 'lucide-react';
 import type { BottomTab, FactorCatalog, Health } from '../types';
+import { DOCK_TABS } from '../lib/navigation';
 import { StrategyTester } from './StrategyTester';
 
 interface BottomDockProps {
@@ -14,11 +15,11 @@ interface BottomDockProps {
   onNotify: (message: string, kind?: 'info' | 'error' | 'success') => void;
 }
 
-const TABS: { key: BottomTab; label: string; icon: React.ReactNode }[] = [
-  { key: 'overview', label: '因子速览', icon: <FlaskConical size={13} /> },
-  { key: 'strategy', label: '策略测试', icon: <Play size={12} /> },
-  { key: 'data', label: '数据仓库', icon: <Database size={13} /> },
-];
+const DOCK_ICONS: Record<BottomTab, React.ReactNode> = {
+  overview: <FlaskConical size={13} />,
+  strategy: <Play size={12} />,
+  data: <Database size={13} />,
+};
 
 function formatInt(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '—';
@@ -42,9 +43,7 @@ function OverviewTab({
           Microsoft Qlib {catalog?.qlibVersion ?? '0.9.7'} 的日频因子定义，直接运行在本地
           Parquet 行情上；不依赖 Qlib 运行时，不访问网络。
         </p>
-        <button className="btn btn-primary btn-small overview-open-btn" onClick={() => onOpenFactor('ROC20')}>
-          打开因子实验室 <ArrowUpRight size={13} />
-        </button>
+        <div className="overview-hero-hint">点击右侧分类卡片，直达对应因子</div>
       </div>
 
       <div className="overview-groups">
@@ -158,10 +157,11 @@ export function BottomDock({
     <section className={`bottom-dock ${open ? 'open' : 'closed'}`} aria-label="研究面板">
       <div className="bottom-dock-header">
         <div className="dock-tabs" role="tablist" aria-label="研究面板标签">
-          {TABS.map((item) => (
+          {DOCK_TABS.map((item) => (
             <button
               key={item.key}
               role="tab"
+              data-dock-tab={item.key}
               aria-selected={tab === item.key}
               className={`dock-tab ${tab === item.key ? 'active' : ''}`}
               onClick={() => {
@@ -169,7 +169,7 @@ export function BottomDock({
                 if (!open) onToggleOpen();
               }}
             >
-              {item.icon}
+              {DOCK_ICONS[item.key]}
               {item.label}
             </button>
           ))}

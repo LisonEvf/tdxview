@@ -22,8 +22,8 @@ import type {
   SymbolItem,
   UniverseResult,
 } from './types';
-import { TopBar, type NavKey } from './components/TopBar';
-import { IconRail } from './components/IconRail';
+import { TopBar } from './components/TopBar';
+import type { PrimaryNavKey } from './lib/navigation';
 import { WatchlistPanel } from './components/WatchlistPanel';
 import { ChartToolbar } from './components/ChartToolbar';
 import { ChartPanel } from './components/ChartPanel';
@@ -95,6 +95,10 @@ interface ToastItem {
   message: string;
   kind: 'info' | 'error' | 'success';
 }
+
+// Full-screen modal workspaces. At most one of these can be open at a time;
+// `settings` is included so it obeys the same mutual-exclusion rule.
+type ModalKey = 'factor' | 'rotation' | 'research' | 'agent' | 'settings' | null;
 
 function loadStored<T>(key: string, fallback: T): T {
   try {
@@ -293,12 +297,12 @@ export default function App() {
 
   const [bottomTab, setBottomTab] = useState<BottomTab>('overview');
   const [bottomOpen, setBottomOpen] = useState(true);
-  const [factorLabOpen, setFactorLabOpen] = useState(false);
-  const [rotationOpen, setRotationOpen] = useState(false);
-  const [researchOpen, setResearchOpen] = useState(false);
-  const [agentOpen, setAgentOpen] = useState(false);
+  // One source of truth for the mutually exclusive modal workspaces. The
+  // old four-boolean version needed hand-written "close the other three"
+  // bookkeeping in every navigation handler and let keyboard shortcuts open a
+  // modal behind the currently visible one.
+  const [activeModal, setActiveModal] = useState<ModalKey>(null);
   const [factorLabFactor, setFactorLabFactor] = useState<string | null>('ROC20');
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -309,6 +313,12 @@ export default function App() {
   const [alertsOpen, setAlertsOpen] = useState(false);
   const alertsRef = useRef<AlertRule[]>(alerts);
   alertsRef.current = alerts;
+
+  const factorLabOpen = activeModal === 'factor';
+  const rotationOpen = activeModal === 'rotation';
+  const researchOpen = activeModal === 'research';
+  const agentOpen = activeModal === 'agent';
+  const settingsOpen = activeModal === 'settings';
 
   const ready = bootDone && !bootError && health != null;
   const favoritesKey = favorites.join('|');
@@ -717,7 +727,7 @@ export default function App() {
     const handler = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
-        setSettingsOpen(false);
+        setActiveModal(null);
         setSearchPurpose('symbol');
         setSearchOpen(true);
         return;
@@ -726,14 +736,14 @@ export default function App() {
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
-      if (factorLabOpen || settingsOpen || searchOpen) return;
+      if (activeModal || searchOpen) return;
       event.preventDefault();
       setSearchPurpose('symbol');
       setSearchOpen(true);
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [factorLabOpen, settingsOpen, searchOpen]);
+  }, [activeModal, searchOpen]);
 
   // ---- actions -------------------------------------------------------------
   const selectSymbol = useCallback((symbol: string) => {
@@ -755,24 +765,24 @@ export default function App() {
     setSelectedSymbol(item.symbol);
     setQuote(item);
     setSearchOpen(false);
-    setFactorLabOpen(false);
-    setResearchOpen(false);
-    setSettingsOpen(false);
+    setActiveModal(null);
   }, [notify, searchPurpose, selectedSymbol]);
 
   const openSymbolSearch = useCallback(() => {
+    setActiveModal(null);
     setSearchPurpose('symbol');
     setSearchOpen(true);
   }, []);
 
   const openCompareSearch = useCallback(() => {
+    setActiveModal(null);
     setSearchPurpose('compare');
     setSearchOpen(true);
   }, []);
 
   const handlePickFromFactor = useCallback((symbol: string) => {
     setSelectedSymbol(symbol);
-    setFactorLabOpen(false);
+    setActiveModal(null);
     notify('已切换到所选标的', 'info');
   }, [notify]);
 
@@ -789,69 +799,26 @@ export default function App() {
   );
 
   const openFactor = useCallback((factorId?: string) => {
-    setSettingsOpen(false);
     setSearchOpen(false);
-    setRotationOpen(false);
-    setResearchOpen(false);
-    setAgentOpen(false);
+    setActiveModal('factor');
     if (factorId) setFactorLabFactor(factorId);
-    setFactorLabOpen(true);
   }, []);
 
-  const handleNavigate = useCallback(
-    (key: NavKey) => {
-      setSettingsOpen(false);
-      if (key === 'factor') {
-        setRotationOpen(false);
-        setResearchOpen(false);
-        setAgentOpen(false);
-        setFactorLabOpen(true);
-        return;
-      }
-      if (key === 'rotation') {
-        setFactorLabOpen(false);
-        setResearchOpen(false);
-        setAgentOpen(false);
-        setRotationOpen(true);
-        return;
-      }
-      if (key === 'research') {
-        setFactorLabOpen(false);
-        setRotationOpen(false);
-        setAgentOpen(false);
-        setResearchOpen(true);
-        return;
-      }
-      if (key === 'agent') {
-        setFactorLabOpen(false);
-        setRotationOpen(false);
-        setResearchOpen(false);
-        setAgentOpen(true);
-        return;
-      }
-      setFactorLabOpen(false);
-      setRotationOpen(false);
-      setResearchOpen(false);
-      setAgentOpen(false);
-      if (key === 'strategy') {
-        setBottomTab('strategy');
-        setBottomOpen(true);
-      } else if (key === 'data') {
-        setBottomTab('data');
-        setBottomOpen(true);
-      } else {
-        setBottomOpen(false);
-      }
-    },
-    [],
-  );
+  // The TopBar only owns the full-screen workspaces. `策略测试` and `数据仓库`
+  // are tabs of the bottom research dock (DOCK_TABS) and are reached there.
+  const handleNavigate = useCallback((key: PrimaryNavKey) => {
+    setSearchOpen(false);
+    if (key === 'chart') {
+      setActiveModal(null);
+      setBottomOpen(false);
+      return;
+    }
+    setActiveModal(key);
+  }, []);
 
   const handleOpenData = useCallback(() => {
-    setFactorLabOpen(false);
-    setRotationOpen(false);
-    setResearchOpen(false);
-    setAgentOpen(false);
-    setSettingsOpen(false);
+    setSearchOpen(false);
+    setActiveModal(null);
     setBottomTab('data');
     setBottomOpen(true);
   }, []);
@@ -932,13 +899,11 @@ export default function App() {
     }
   }, [notify]);
 
-  let activeNav: NavKey = 'chart';
+  let activeNav: PrimaryNavKey = 'chart';
   if (factorLabOpen) activeNav = 'factor';
   else if (rotationOpen) activeNav = 'rotation';
   else if (researchOpen) activeNav = 'research';
   else if (agentOpen) activeNav = 'agent';
-  else if (bottomOpen && bottomTab === 'strategy') activeNav = 'strategy';
-  else if (bottomOpen && bottomTab === 'data') activeNav = 'data';
 
   if (!ready) {
     return <BootScreen failed={bootDone && !!bootError} error={bootError} onRetry={() => setBootKey((k) => k + 1)} />;
@@ -962,11 +927,8 @@ export default function App() {
         alertCount={alerts.filter((rule) => rule.enabled).length}
         onOpenAlerts={() => setAlertsOpen(true)}
         onOpenSettings={() => {
-          setFactorLabOpen(false);
-          setRotationOpen(false);
-          setResearchOpen(false);
-          setAgentOpen(false);
-          setSettingsOpen(true);
+          setSearchOpen(false);
+          setActiveModal('settings');
         }}
         onMinimize={() => void window.tdxview.windowControls.minimize()}
         onToggleMaximize={() => void window.tdxview.windowControls.toggleMaximize()}
@@ -974,21 +936,6 @@ export default function App() {
       />
 
       <div className="workspace">
-        <IconRail
-          leftPanel={leftPanel}
-          onSelectPanel={(panel) => setLeftPanel(panel)}
-          onOpenFactor={() => openFactor('ROC20')}
-          onOpenData={handleOpenData}
-          onOpenSettings={() => {
-            setFactorLabOpen(false);
-            setRotationOpen(false);
-            setResearchOpen(false);
-            setAgentOpen(false);
-            setSettingsOpen(true);
-          }}
-          watchlistCount={favorites.length}
-        />
-
         <WatchlistPanel
           panel={leftPanel}
           items={displayWatchItems}
@@ -1027,7 +974,6 @@ export default function App() {
             customTemplates={customTemplates}
             onSaveTemplate={saveIndicatorTemplate}
             onDeleteTemplate={deleteIndicatorTemplate}
-            onOpenFactor={() => openFactor('ROC20')}
             symbol={selectedSymbol}
             expressionLayers={expressionLayers}
             expressionEvaluations={expressionEvaluations}
@@ -1121,19 +1067,19 @@ export default function App() {
         symbol={selectedSymbol}
         symbolName={displayQuote?.name ?? null}
         onPickSymbol={handlePickFromFactor}
-        onClose={() => setFactorLabOpen(false)}
+        onClose={() => setActiveModal(null)}
         onNotify={notify}
       />
 
-      <FactorRotationModal open={rotationOpen} onClose={() => setRotationOpen(false)} />
+      <FactorRotationModal open={rotationOpen} onClose={() => setActiveModal(null)} />
 
-      <ResearchModal open={researchOpen} onClose={() => setResearchOpen(false)} />
+      <ResearchModal open={researchOpen} onClose={() => setActiveModal(null)} />
 
-      <AgentModal open={agentOpen} onClose={() => setAgentOpen(false)} />
+      <AgentModal open={agentOpen} onClose={() => setActiveModal(null)} />
 
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => setActiveModal(null)}
         health={health}
         appInfo={appInfo}
         onOpenData={handleOpenData}
