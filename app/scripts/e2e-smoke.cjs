@@ -210,6 +210,74 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log('INITIAL', JSON.stringify(initial));
     await shot('e2e-01-main.png');
 
+    // ---- navigation audit ---------------------------------------------------
+    // The navigation contract: one global TopBar nav with one entry per
+    // workspace, one left-panel switcher (8 tabs), one bottom-dock switcher
+    // (3 tabs).  No second generic shortcut to the same destination.
+    actionLog.push('navigation audit');
+    const navAudit = await evalJs(`(() => {
+      const txt = (el) => (el?.textContent || '').replace(/\\s+/g, ' ').trim();
+      const topItems = Array.from(document.querySelectorAll('.topnav .topnav-item'));
+      const leftTabs = Array.from(document.querySelectorAll('.wl-mini-tab'));
+      const dockTabs = Array.from(document.querySelectorAll('.dock-tab'));
+      return {
+        primaryGroups: document.querySelectorAll('nav.topnav[aria-label="主导航"]').length,
+        primaryKeys: topItems.map(el => el.dataset.navKey),
+        primaryLabels: topItems.map(txt),
+        primaryCurrent: topItems.filter(el => el.getAttribute('aria-current') === 'page').map(txt),
+        railCount: document.querySelectorAll('.rail, .rail-btn').length,
+        leftSwitcherGroups: document.querySelectorAll('.wl-mini-tabs').length,
+        leftSwitcherKeys: leftTabs.map(el => el.dataset.panel),
+        dockSwitcherGroups: document.querySelectorAll('.dock-tabs').length,
+        dockSwitcherKeys: dockTabs.map(el => el.dataset.dockTab),
+        toolbarFactorShortcuts: document.querySelectorAll('.tb-factor-shortcut').length,
+        genericFactorLinks: document.querySelectorAll('.overview-open-btn, .rs-link').length,
+        settingsTriggers: document.querySelectorAll('.topbar-icon[aria-label="设置"]').length,
+        helperSettingsEntry: document.querySelectorAll('[aria-label="关于与帮助"]').length,
+        contextualFactorDoors: {
+          overviewGroups: document.querySelectorAll('.overview-group').length,
+          sidebarCards: document.querySelectorAll('.factor-mini-card').length,
+        },
+      };
+    })()`, false);
+    console.log('NAV_AUDIT', JSON.stringify(navAudit));
+    const expectNav = (condition, message) => { if (!condition) throw new Error('NAV_AUDIT_FAILED: ' + message); };
+    expectNav(navAudit.primaryGroups === 1, 'exactly one primary nav');
+    expectNav(JSON.stringify(navAudit.primaryKeys) === JSON.stringify(['chart', 'factor', 'rotation', 'research', 'agent']), 'primary nav keys/order');
+    expectNav(new Set(navAudit.primaryLabels).size === navAudit.primaryLabels.length, 'primary nav labels are unique');
+    expectNav(navAudit.primaryCurrent.length === 1 && navAudit.primaryCurrent[0] === '图表', 'exactly one current primary nav');
+    expectNav(navAudit.railCount === 0, 'legacy icon rail removed');
+    expectNav(navAudit.leftSwitcherGroups === 1 && navAudit.leftSwitcherKeys.length === 8, 'one left-panel switcher with 8 tabs');
+    expectNav(navAudit.dockSwitcherGroups === 1 && JSON.stringify(navAudit.dockSwitcherKeys) === JSON.stringify(['overview', 'strategy', 'data']), 'one dock switcher with 3 tabs');
+    expectNav(navAudit.toolbarFactorShortcuts === 0, 'toolbar factor duplicate removed');
+    expectNav(navAudit.genericFactorLinks === 0, 'generic factor-lab duplicates removed');
+    expectNav(navAudit.settingsTriggers === 1 && navAudit.helperSettingsEntry === 0, 'single settings entry');
+    expectNav(navAudit.contextualFactorDoors.overviewGroups === 6 && navAudit.contextualFactorDoors.sidebarCards === 8, 'contextual factor deep links kept');
+
+    // Modal workspaces are mutually exclusive: Ctrl+K must replace the
+    // visible modal instead of opening a search box behind it.
+    actionLog.push('navigation modal state');
+    await clickText('.topnav-item', '因子库');
+    await waitFor(`document.querySelector('.factor-modal') && document.querySelector('.topnav-item[aria-current="page"]')?.textContent.trim() === '因子库'`, 8000, 'factor modal from primary nav');
+    await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))`, false);
+    await waitFor(`document.querySelector('.search-modal') && !document.querySelector('.factor-modal')`, 5000, 'Ctrl+K replaces the active modal');
+    const navModalSwap = await evalJs(`({ search: Boolean(document.querySelector('.search-modal')), factor: Boolean(document.querySelector('.factor-modal')), current: document.querySelector('.topnav-item[aria-current="page"]')?.textContent.trim() || null })`, false);
+    console.log('NAV_MODAL_SWAP', JSON.stringify(navModalSwap));
+    expectNav(navModalSwap.search && !navModalSwap.factor, 'only the search modal is open');
+    await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`, false);
+    await waitFor(`!document.querySelector('.search-modal')`, 3000, 'search modal closed by Escape');
+
+    // A contextual deep link (right-sidebar factor card) still opens the lab
+    // at that exact factor instead of the generic "last viewed" entry.
+    const deepLinkId = await evalJs(`document.querySelector('.factor-mini-card .factor-mini-id')?.textContent.trim() || null`, false);
+    await clickJs(`document.querySelector('.factor-mini-card')`);
+    await waitFor(`document.querySelector('.factor-modal') && document.querySelector('.factor-id-big')?.textContent.trim() === ${JSON.stringify(deepLinkId)}`, 10000, 'sidebar factor card deep-link');
+    const navDeepLink = await evalJs(`({ cardId: ${JSON.stringify(deepLinkId)}, openedId: document.querySelector('.factor-id-big')?.textContent.trim() || null })`, false);
+    console.log('NAV_DEEP_LINK', JSON.stringify(navDeepLink));
+    expectNav(Boolean(deepLinkId) && navDeepLink.openedId === deepLinkId, 'sidebar factor card opens its own factor id');
+    await clickJs(`document.querySelector('.factor-close')`);
+    await waitFor(`!document.querySelector('.factor-modal')`, 3000, 'factor lab closed after deep-link');
+
     // Search flow
     actionLog.push('search');
     await clickJs(`document.querySelector('.topbar-search')`);
@@ -476,8 +544,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     // Strategy tester
     actionLog.push('strategy tester');
-    await clickText('.topnav-item', '策略测试');
+    await clickText('.dock-tab', '策略测试');
     await waitFor(`document.querySelector('.strategy-body')`, 5000, 'strategy tab');
+    await waitFor(`document.querySelector('.topnav-item[aria-current="page"]')?.textContent.trim() === '图表'`, 3000, 'dock panel keeps chart as the primary nav');
     await waitFor(`document.querySelectorAll('.strategy-metric strong').length === 6 && document.querySelectorAll('.strategy-chart-wrap svg path').length > 1`, 30000, 'backtest completed');
     const strategyInfo = await evalJs(`({metrics:Array.from(document.querySelectorAll('.strategy-metric')).map(x=>x.innerText.replace(/\\n/g,' ')), holding:Array.from(document.querySelectorAll('.strategy-holding-name')).map(x=>x.textContent), footnote:document.querySelector('.strategy-footnote')?.innerText.slice(0,120), paths:document.querySelectorAll('.strategy-chart-wrap svg path').length})`, false);
     console.log('STRATEGY', JSON.stringify(strategyInfo));
@@ -485,7 +554,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     // Data tab
     actionLog.push('data tab');
-    await clickText('.topnav-item', '数据');
+    await clickText('.dock-tab', '数据仓库');
     await waitFor(`document.querySelector('.data-body .pipeline-row')`, 5000, 'data tab');
     const dataInfo = await evalJs(`({pipeline:document.querySelector('.data-body .pipeline-row')?.innerText, cards:Array.from(document.querySelectorAll('.data-stat-card')).map(x=>x.innerText.replace(/\\n/g,' | ')), path:document.querySelector('.data-path-row code')?.textContent})`, false);
     console.log('DATA', JSON.stringify(dataInfo));
@@ -751,6 +820,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const summary = {
       ok: errors.length === 0,
       initial,
+      navAudit,
+      navModalSwap,
+      navDeepLink,
       factorInfo,
       rsqr,
       pickedName,

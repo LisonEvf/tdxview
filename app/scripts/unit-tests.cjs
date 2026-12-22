@@ -34,6 +34,7 @@ function loadTs(relativePath) {
 const indicators = loadTs('src/lib/indicators.ts');
 const alerts = loadTs('src/lib/alerts.ts');
 const drawings = loadTs('src/lib/drawings.ts');
+const navigation = loadTs('src/lib/navigation.ts');
 
 let passed = 0;
 function test(name, fn) {
@@ -269,6 +270,40 @@ test('old trend/rect/vline drawing entries remain intact after sanitize', () => 
     assert.deepStrictEqual(restored.points, points);
     assert.strictEqual(restored.id, made.id);
   }
+});
+
+// ---------------------------------------------------------------- navigation
+test('primary navigation has unique entries and leaves dock panels out of TopBar', () => {
+  const items = navigation.PRIMARY_NAV;
+  assert.deepStrictEqual(items.map((item) => item.key), ['chart', 'factor', 'rotation', 'research', 'agent']);
+  assert.strictEqual(new Set(items.map((item) => item.label)).size, items.length);
+  assert.strictEqual(new Set(items.map((item) => item.key)).size, items.length);
+  assert.ok(!items.some((item) => item.key === 'strategy' || item.key === 'data'), 'dock tabs are not top-level destinations');
+});
+
+test('left panel registry covers all 8 list types exactly once', () => {
+  const items = navigation.LEFT_PANEL_TABS;
+  assert.deepStrictEqual(items.map((item) => item.key), [
+    'watchlist', 'gainers', 'losers', 'speed', 'gain5m', 'hot', 'turnover', 'amplitude',
+  ]);
+  assert.strictEqual(new Set(items.map((item) => item.label)).size, 8);
+});
+
+test('dock registry covers all 3 bottom tabs exactly once', () => {
+  const items = navigation.DOCK_TABS;
+  assert.deepStrictEqual(items.map((item) => item.key), ['overview', 'strategy', 'data']);
+  assert.strictEqual(new Set(items.map((item) => item.label)).size, 3);
+});
+
+test('navigation surfaces consume one shared registry and keep duplicates removed', () => {
+  const read = (file) => fs.readFileSync(path.join(appDir, 'src', file), 'utf8');
+  assert.ok(read('components/TopBar.tsx').includes('PRIMARY_NAV'));
+  assert.ok(read('components/WatchlistPanel.tsx').includes('LEFT_PANEL_TABS'));
+  assert.ok(read('components/BottomDock.tsx').includes('DOCK_TABS'));
+  assert.ok(!fs.existsSync(path.join(appDir, 'src', 'components', 'IconRail.tsx')), 'legacy icon rail stays removed');
+  assert.ok(!read('components/ChartToolbar.tsx').includes('tb-factor-shortcut'), 'no toolbar factor shortcut duplicate');
+  assert.ok(!read('components/BottomDock.tsx').includes('overview-open-btn'), 'no generic factor-lab CTA duplicate');
+  assert.ok(!read('components/RightSidebar.tsx').includes('rs-link'), 'no generic factor-lab header-link duplicate');
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ' (with failures)' : ''}`);
