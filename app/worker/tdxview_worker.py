@@ -9,9 +9,11 @@ through the vendored legacy client only after the user enables live quotes.
 from __future__ import annotations
 
 import json
+import csv
 import math
 import os
 import sys
+import threading
 import time
 import traceback
 from datetime import date, datetime
@@ -29,8 +31,14 @@ if str(_here) not in sys.path:
 
 from data_service import DataService  # noqa: E402
 from factor_service import FactorService  # noqa: E402
+from custom_factor_service import CustomFactorService  # noqa: E402
 from live_service import LiveService, LiveUnavailable  # noqa: E402
 from research_service import ResearchService  # noqa: E402
+from research_p2 import ResearchP2Error, StrictResearchService  # noqa: E402
+from hypothesis_service import HypothesisError, HypothesisService  # noqa: E402
+from research_data_audit import build_g0b_audit  # noqa: E402
+from ingest_service import IngestError, IngestService  # noqa: E402
+from backfill_service import BackfillError, BackfillService  # noqa: E402
 
 PROTOCOL_VERSION = 1
 
@@ -87,12 +95,46 @@ class Worker:
     def __init__(self, warehouse_root: str, cache_dir: str | None):
         self.started = time.time()
         self.data = DataService(warehouse_root)
-        self.factors = FactorService(self.data, cache_dir)
+        custom_dir = str(Path(cache_dir).resolve().parent / "custom-factors") if cache_dir else None
+        self.custom_factors = CustomFactorService(custom_dir)
+        self.factors = FactorService(self.data, cache_dir, self.custom_factors)
         research_dir = str(Path(cache_dir).resolve().parent / "factor-research") if cache_dir else None
         self.research = ResearchService(self.factors, research_dir)
+        research_root = Path(research_dir) if research_dir else None
+        self.research_p2 = StrictResearchService(
+            self.factors,
+            (research_root / "v2") if research_root else None,
+            (research_root / "ledger.json") if research_root else None,
+        )
+        self.hypotheses = HypothesisService(
+            (research_root / "v2" / "hypotheses.jsonl") if research_root else None
+        )
         self.live = LiveService(self.data._name_for)
+        # Post-close collector.  Disabled by default (the persisted setting is
+        # explicit opt-in); when disabled the scheduler thread only sleeps.
+        self._writer_lock = threading.Lock()
+        self.ingest = IngestService(
+            self.data,
+            cache_dir=cache_dir,
+            on_refresh=self._invalidate_data_caches,
+            writer_lock=self._writer_lock,
+        )
+        self.ingest.start()
+        self.backfill = BackfillService(
+            self.data,
+            cache_dir=cache_dir,
+            writer_lock=self._writer_lock,
+            on_refresh=self._invalidate_data_caches,
+        )
         self.warehouse_root = warehouse_root
         self.cache_dir = cache_dir
+
+    def _invalidate_data_caches(self) -> None:
+        """Called by IngestService after the warehouse asOf advances."""
+        try:
+            self.factors.invalidate_data_caches()
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            sys.stderr.write(f"[tdxview-worker] cache invalidation failed: {exc}\n")
 
     def dispatch(self, method: str, params: dict[str, Any]) -> Any:
         if not isinstance(params, dict):
@@ -124,6 +166,10 @@ class Worker:
             )
         if method == "factor_catalog":
             return self.factors.catalog()
+        if method == "custom_factor_list":
+            return self.factors.custom_catalog()
+        if method == "custom_factor_register":
+            return self.factors.register_custom_factor(params)
         if method == "factor_series":
             return self.factors.factor_series(
                 params.get("symbol", ""),
@@ -176,6 +222,100 @@ class Worker:
             return self.research.run_round(params)
         if method == "factor_research_round_detail":
             return self.research.round_detail(params.get("roundId") or params.get("id") or "")
+        if method.startswith("factor_research_p2_"):
+            try:
+                if method == "factor_research_p2_screen":
+                    return self.research_p2.screen(params)
+                if method == "factor_research_p2_freeze":
+                    return self.research_p2.freeze(params)
+                if method == "factor_research_p2_reveal":
+                    return self.research_p2.reveal(params)
+                if method == "factor_research_p2_detail":
+                    return self.research_p2.detail(params)
+                if method == "factor_research_p2_list":
+                    return self.research_p2.list_batches()
+                if method == "factor_research_p2_holdout_status":
+                    return self.research_p2.holdout_status()
+                if method == "factor_research_p2_brief":
+                    brief = self.research_p2.brief()
+                    try:
+                        listed = self.hypotheses.list_hypotheses(as_of=str(self.data.health().get("asOf")))
+                        brief["dueHypotheses"] = [item for item in listed["hypotheses"] if item.get("due")]
+                        brief["dueHypothesisCount"] = listed.get("dueCount", 0)
+                        if brief["dueHypothesisCount"]:
+                            brief["actions"] = [{
+                                "code": "REVIEW_DUE_HYPOTHESES",
+                                "priority": 0,
+                                "owner": "human",
+                                "title": f"{brief['dueHypothesisCount']} 张假设卡到期，先复核",
+                                "detail": "打开严格研究面板的「记录人工复核结论」，结合新证据填写 outcome 与理由；到期不等于证伪，也不等于可交易。",
+                            }, *brief["actions"]]
+                            memory = self.research_p2.memory()
+                            workup = []
+                            for card in brief["dueHypotheses"]:
+                                factors = {str(item).upper() for item in (card.get("factorIds") or [])}
+                                matches = []
+                                for candidate in memory.get("hypotheses", []):
+                                    member_factors = {
+                                        str(member.get("factor") or "").upper()
+                                        for member in (candidate.get("members") or [])
+                                    }
+                                    if not (factors & member_factors):
+                                        continue
+                                    matches.append({
+                                        "hypothesisKey": candidate.get("hypothesisKey"),
+                                        "latestStatus": candidate.get("latestStatus"),
+                                        "attemptCount": candidate.get("attemptCount"),
+                                        "screenFailed": candidate.get("latest", {}).get("screenFailed") or [],
+                                        "holdoutFailed": candidate.get("latest", {}).get("holdoutFailed") or [],
+                                    })
+                                if any(item["latestStatus"] == "rejected" for item in matches):
+                                    suggested = "已有 rejected 记录；先读失败 check，不要无理由重复试验。"
+                                elif matches:
+                                    suggested = "已有 P2 记录；核对最新阶段与失败 check，再决定是否换新快照重做。"
+                                else:
+                                    suggested = "无历史 P2 记录；新快照可先严格预筛。"
+                                workup.append({
+                                    "hypothesisId": card.get("hypothesisId"),
+                                    "factorIds": sorted(factors),
+                                    "matches": matches[:8],
+                                    "suggestedAction": suggested,
+                                })
+                            brief["dueWorkup"] = workup
+                    except HypothesisError as exc:
+                        brief["dueHypotheses"] = []
+                        brief["dueHypothesisCount"] = 0
+                        brief["hypothesisError"] = str(exc)
+                    return brief
+                if method == "factor_research_p2_memory":
+                    return self.research_p2.memory()
+            except ResearchP2Error as exc:
+                raise RpcError(exc.code, str(exc)) from exc
+        if method == "factor_research_g0b_audit":
+            tables_path = self.data.warehouse_root.parent.parent.parent / "schema" / "warehouse_tables.csv"
+            rows: list[dict[str, str]] = []
+            if tables_path.exists():
+                with tables_path.open(encoding="utf-8-sig", newline="") as handle:
+                    rows = list(csv.DictReader(handle))
+            return build_g0b_audit(self.data.health(), rows)
+        if method == "factor_research_tradability_diagnostics":
+            return self.data.tradability_diagnostics()
+        if method.startswith("factor_research_hypothesis_"):
+            try:
+                if method == "factor_research_hypothesis_register":
+                    payload = dict(params)
+                    payload.setdefault("createdAsOf", self.data.health().get("asOf"))
+                    return self.hypotheses.register(payload)
+                if method == "factor_research_hypothesis_list":
+                    return self.hypotheses.list_hypotheses(as_of=str(self.data.health().get("asOf")))
+                if method == "factor_research_hypothesis_retire":
+                    return self.hypotheses.retire(params)
+                if method == "factor_research_hypothesis_review":
+                    payload = dict(params)
+                    payload.setdefault("asOf", self.data.health().get("asOf"))
+                    return self.hypotheses.review(payload)
+            except HypothesisError as exc:
+                raise RpcError(exc.code, str(exc)) from exc
         if method == "live_status":
             return self.live.status()
         if method == "live_quote":
@@ -197,6 +337,24 @@ class Worker:
                 )
             except LiveUnavailable as exc:
                 raise RpcError("LIVE_UNAVAILABLE", str(exc)) from exc
+        if method == "ingest_status":
+            return self.ingest.status()
+        if method == "ingest_configure":
+            return self.ingest.configure(params.get("enabled"))
+        if method == "ingest_run":
+            try:
+                return self.ingest.run_now(params.get("date"))
+            except IngestError as exc:
+                raise RpcError("INGEST_BUSY", str(exc)) from exc
+        if method == "backfill_status":
+            return self.backfill.status()
+        if method == "backfill_start":
+            try:
+                return self.backfill.start(params)
+            except BackfillError as exc:
+                raise RpcError("BACKFILL_BUSY", str(exc)) from exc
+        if method == "backfill_cancel":
+            return self.backfill.cancel()
         raise RpcError("UNKNOWN_METHOD", f"未知方法: {method}")
 
     def run(self) -> int:
@@ -266,6 +424,14 @@ class Worker:
             pass
         try:
             self.live.close()
+        except Exception:
+            pass
+        try:
+            self.ingest.close()
+        except Exception:
+            pass
+        try:
+            self.backfill.close()
         except Exception:
             pass
         return 0

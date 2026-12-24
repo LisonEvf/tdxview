@@ -4,14 +4,16 @@ A research round does four things on a frozen warehouse snapshot:
 
 1. split the recent valid dates into train / validation / locked holdout
    (with a purge gap around the label horizon);
-2. screen a user-selectable pool of Alpha158 factors (direction learned on
-   train only) and generate simple equal-weight rank combinations from the
-   best training candidates;
+2. screen a user-selectable pool of Alpha158 and/or registered custom factors
+   (direction learned on train only) and generate simple equal-weight rank
+   combinations from the best training candidates;
 3. evaluate both kinds on validation and holdout against a hard gate;
 4. append the round and its candidates to a small persistent research
    ledger.  Repeating the same snapshot + parameters is idempotent.
 
-The LLM is deliberately not involved here.  Everything numeric and every
+Inputs use the corrected research panel (PIT daily amount top N + HFQ), and a
+round key includes the data version and factor-definition fingerprints.  The
+LLM is deliberately not involved here.  Everything numeric and every
 acceptance decision is deterministic; optional LLM hypothesis generation can
 be layered on later by feeding expressions through the same evaluator.
 """
@@ -30,8 +32,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from data_service import _f
-from qlib_alpha158 import QLIB_VERSION, get_catalog, get_factor_meta
+from data_service import RESEARCH_DATA_VERSION, _f
+from qlib_alpha158 import QLIB_VERSION
 
 # A deliberately small but diverse first-round pool.  All IDs are ordinary
 # Alpha158 factors; users can pass their own list (up to 40 IDs) instead.
@@ -261,6 +263,18 @@ class ResearchService:
     def defaults(self) -> dict[str, Any]:
         return {"factors": list(DEFAULT_RESEARCH_FACTORS), **deepcopy(DEFAULT_RESEARCH_PARAMS)}
 
+    def _factor_fingerprints(self, factors: list[str]) -> list[dict[str, Any]]:
+        fingerprints = []
+        for fid in factors:
+            meta = self.factors.factor_meta(fid)
+            if meta.get("source") == "custom":
+                fingerprints.append(
+                    {"factor": fid, "formulaHash": meta.get("formulaHash"), "version": meta.get("version")}
+                )
+            else:
+                fingerprints.append({"factor": fid, "qlibVersion": QLIB_VERSION})
+        return fingerprints
+
     def state(self, limit: int = 8) -> dict[str, Any]:
         ledger = self._read_ledger()
         rounds = ledger.get("rounds", [])
@@ -301,10 +315,10 @@ class ResearchService:
             ids = list(DEFAULT_RESEARCH_FACTORS)
         if len(ids) > 40:
             raise ValueError("自动研究候选因子最多 40 个；可分批探索")
-        catalog = {item["id"] for item in get_catalog().get("factors", [])}
+        catalog = self.factors.available_factor_ids()
         for fid in ids:
             if fid not in catalog:
-                raise ValueError(f"未知 Alpha158 因子：{fid}")
+                raise ValueError(f"未知因子：{fid}（Alpha158 用裸 ID；自研因子用完整的 OF_...@version）")
         return sorted(ids)
 
     @staticmethod
@@ -394,8 +408,12 @@ class ResearchService:
         health = self.factors.data.health()
         as_of = health.get("asOf")
         ts = _now()
-        snapshot = f"{as_of}|{health.get('dailyBars')}|{health.get('lastDate')}|qlib:{QLIB_VERSION}"
-        key_obj = {"snapshot": snapshot, "factors": factors, "params": p}
+        snapshot = (
+            f"{as_of}|{health.get('dailyBars')}|{health.get('lastDate')}|"
+            f"qlib:{QLIB_VERSION}|data:{RESEARCH_DATA_VERSION}"
+        )
+        fingerprints = self._factor_fingerprints(factors)
+        key_obj = {"snapshot": snapshot, "factors": factors, "factorFingerprints": fingerprints, "params": p}
         round_key = hashlib.sha1(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
         ledger = self._read_ledger()
         existing = next((r for r in reversed(ledger.get("rounds", [])) if r.get("roundKey") == round_key), None)
@@ -511,7 +529,7 @@ class ResearchService:
         all_ic: dict[str, pd.Series] = {}
         meta_map: dict[str, dict[str, Any]] = {}
         for fid in factors:
-            meta_map[fid] = get_factor_meta(fid)
+            meta_map[fid] = self.factors.factor_meta(fid)
             vec, _ = self.factors._factor_vector(universe, fid)
             raw_w = pd.to_numeric(vec, errors="coerce").replace([np.inf, -np.inf], np.nan).to_numpy(dtype="float64")[
                 np.asarray(row_mask, dtype=bool)
@@ -542,7 +560,11 @@ class ResearchService:
                 display_name=f"{fid} {'反向' if direction < 0 else '正向'}",
                 members=[{"factor": fid, "direction": direction, "weight": 1.0}],
                 family=str(meta.get("category") or ""),
-                source="Alpha158 catalog",
+                source=(
+                    f"custom:{meta.get('version')}"
+                    if meta.get("source") == "custom"
+                    else "Alpha158 catalog"
+                ),
                 expression=str(meta.get("expression") or fid),
                 direction=direction,
             )
@@ -754,7 +776,9 @@ class ResearchService:
             "roundKey": round_key,
             "createdAt": _now(),
             "asOf": as_of,
+            "dataVersion": RESEARCH_DATA_VERSION,
             "snapshot": snapshot,
+            "factorFingerprints": self._factor_fingerprints(factors),
             "params": {**p, "factors": factors},
             "split": split["json"],
             "counts": counts,
@@ -767,7 +791,11 @@ class ResearchService:
                 "minHoldoutIc", "minCoverage", "maxCorrelation",
             )},
             "method": {
-                "universe": f"固定使用最新交易日成交额前 {universe} 只 A 股（固定样本池，有幸存者偏差）；未复权，未建模停牌/涨跌停/ST/滑点。",
+                "universe": (
+                    f"每个交易日按当日成交额取前 {universe} 只 A 股（历史 PIT 动态样本池）；"
+                    "仓库仅含当前上市标的，未建模停牌/涨跌停/ST 与滑点，幸存者偏差未完全消除。"
+                ),
+                "adjustment": "后复权价格（HFQ，成交量反向调整、成交额不变）。",
                 "split": "仅使用最近 window 个有效日期；按日期先训练、后验证、最后留出。段间 purge = horizon + 1 个交易日，防止标签窗口重叠。holdout 仅用于最终闸门，不用于方向/候选生成。",
                 "direction": "单因子方向由训练窗 RankIC 均值符号决定；之后所有比较都用同一方向。",
                 "combination": "从训练窗通过预筛、且训练窗截面相关 < maxCorrelation 的前 comboSeedCount 个因子里生成等权 rank 组合（pair 优先，另外至多一个 triple）。组合须在验证窗 RankIC 高于最佳成员才可通过该门。",
@@ -852,6 +880,9 @@ class ResearchService:
         top_pct: float,
         cost_bps: float,
         horizon: int,
+        entry_blocked: Any | None = None,
+        exit_blocked: Any | None = None,
+        unknown_tradability: Any | None = None,
     ) -> dict[str, Any]:
         """Top-pct long-only equal-weight backtest on one date segment."""
         if len(period_dates) == 0:
@@ -871,6 +902,13 @@ class ResearchService:
         period_rows: list[dict[str, Any]] = []
         prev_names: set[str] | None = None
         turnovers: list[float] = []
+        entry_arr = np.asarray(entry_blocked, dtype="float64") if entry_blocked is not None else None
+        exit_arr = np.asarray(exit_blocked, dtype="float64") if exit_blocked is not None else None
+        unknown_arr = np.asarray(unknown_tradability, dtype="float64") if unknown_tradability is not None else None
+        selected_total = 0
+        entry_blocked_selected = 0
+        exit_blocked_selected = 0
+        unknown_selected = 0
         for dt in rebal:
             mask = (d_arr == np.datetime64(dt))
             day_s = s_arr[mask]
@@ -884,6 +922,13 @@ class ResearchService:
             k = max(1, int(math.ceil(n * top_pct)))
             order = np.argsort(-s_good, kind="mergesort")
             chosen = order[:k]
+            selected_total += int(len(chosen))
+            if entry_arr is not None:
+                entry_blocked_selected += int(np.nansum(entry_arr[mask][good][chosen]))
+            if exit_arr is not None:
+                exit_blocked_selected += int(np.nansum(exit_arr[mask][good][chosen]))
+            if unknown_arr is not None:
+                unknown_selected += int(np.nansum(unknown_arr[mask][good][chosen]))
             gross = float(np.mean(l_good[chosen]))
             net = gross - cost
             bench = float(np.mean(l_good))
@@ -922,7 +967,7 @@ class ResearchService:
         dstd = float(np.std(diff, ddof=1)) if len(diff) > 1 else float("nan")
         if math.isfinite(dstd) and dstd > 1e-15:
             info_ratio = float(np.mean(diff) * (252.0 / horizon) / (dstd * math.sqrt(252.0 / horizon)))
-        return {
+        result = {
             "periods": len(rets),
             "totalReturn": _num(equity - 1.0),
             "benchmarkTotalReturn": _num(benchmark - 1.0),
@@ -935,3 +980,15 @@ class ResearchService:
             "averageTurnover": _num(float(np.mean(turnovers))) if turnovers else None,
             "equityCurve": period_rows,
         }
+        if entry_arr is not None or exit_arr is not None or unknown_arr is not None:
+            result["tradabilitySelected"] = {
+                "selectedRows": selected_total,
+                "entryLimitUpSelected": entry_blocked_selected,
+                "exitLimitDownSelected": exit_blocked_selected,
+                "entryShare": (entry_blocked_selected / selected_total) if selected_total else None,
+                "exitShare": (exit_blocked_selected / selected_total) if selected_total else None,
+                "unknownNameSelected": unknown_selected,
+                "unknownNameShare": (unknown_selected / selected_total) if selected_total else None,
+                "note": "仅按验证窗已选中的 Top 多头行统计；不改变选股、收益或门槛。",
+            }
+        return result

@@ -98,6 +98,16 @@ class QlibExpressionTests(unittest.TestCase):
         rsq = q.compute_factor(self.frame, "RSQR20").to_numpy(dtype="float64")
         np.testing.assert_array_equal(result.values.to_numpy().astype(bool), (roc > 1.05) & (rsq > 0.7))
         self.assertEqual(set(result.used_factors), {"ROC20", "RSQR20"})
+
+    def test_expression_warmup_handles_nested_rolling_and_future_refs(self) -> None:
+        self.assertEqual(qe.expression_warmup("Mean($close, 60)"), 60)
+        self.assertEqual(qe.expression_warmup("Ref($close, 20) / $close"), 21)
+        self.assertEqual(qe.expression_warmup("Sum(Mean($close, 5), 20)"), 24)
+        self.assertEqual(qe.expression_warmup("Corr($close, $volume, 20)"), 20)
+        self.assertEqual(qe.expression_warmup("ROC20"), 21)
+        self.assertEqual(qe.expression_warmup("MA20"), 20)
+        with self.assertRaises(ValueError):
+            qe.expression_warmup("Ref($close, -1)")
         curve = qe.evaluate_expression(self.df, "Mean($close, 5) / $close")
         self.assertFalse(curve.is_boolean)
         self.assertTrue(np.isfinite(curve.values.iloc[-1]))

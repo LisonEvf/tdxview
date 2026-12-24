@@ -19,6 +19,8 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from warehouse_schema import WAREHOUSE_COLUMNS
+
 # A very small set of display-name corrections.  TDX's four-character stock
 # name field sometimes retains an ex-dividend prefix and truncates the final
 # character (for example "XD贵州茅").  The raw warehouse value is never
@@ -59,6 +61,10 @@ _INTERVAL_LABELS = {
     "1M": "月线",
 }
 _ADJUST_LABELS = {"none": "未复权", "qfq": "前复权", "hfq": "后复权"}
+# Bump this whenever the factor-research price/universe contract changes.
+# FactorService cache keys and ResearchService round keys include it so old
+# results can never be replayed under a new research convention by accident.
+RESEARCH_DATA_VERSION = "rd_hfq_pit_amount_v1"
 # (aggregate minutes, number of most-recent trading days to load)
 _MINUTE_CONFIG: dict[str, tuple[int, int]] = {
     "intraday": (1, 1),
@@ -132,6 +138,46 @@ def _display_name(symbol: str, raw_name: str | None) -> str | None:
     return DISPLAY_ALIASES.get(code) or raw_name
 
 
+def calendar_forward_label(frame: pd.DataFrame, calendar: Any, horizon: int) -> pd.Series:
+    """Forward return on the *market* trading calendar, not a stock's own rows.
+
+    Entry is the next market trading day's close and exit is horizon market
+    days after that; a missing bar at either point (suspension/delisting gap)
+    produces NaN instead of silently stretching the label over more weeks.
+    """
+    if horizon < 0:
+        raise ValueError("horizon 不能为负数")
+    dates = pd.DatetimeIndex(pd.to_datetime(calendar)).sort_values().unique()
+    if len(dates) == 0:
+        return pd.Series(np.nan, index=frame.index, dtype="float64")
+    positions = pd.Index(dates).get_indexer(frame["trade_date"])
+    if (positions < 0).any():
+        raise ValueError("日线日期不在交易日历中")
+    n_dates = len(dates)
+    wide = (
+        frame.pivot(index="trade_date", columns="instrument_id", values="close")
+        .reindex(dates)
+        .astype("float64")
+    )
+    values = wide.to_numpy(dtype="float64")
+    columns = wide.columns.get_indexer(frame["instrument_id"])
+
+    def close_at(forward: int) -> np.ndarray:
+        target_pos = positions + forward
+        out = np.full(len(frame), np.nan, dtype="float64")
+        ok = (target_pos < n_dates) & (columns >= 0)
+        if not ok.any():
+            return out
+        out[ok] = values[target_pos[ok], columns[ok]]
+        return out
+
+    entry = close_at(1)
+    exit_ = close_at(horizon + 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        label = exit_ / entry - 1.0
+    return pd.Series(label, index=frame.index, dtype="float64").replace([np.inf, -np.inf], np.nan)
+
+
 def _wall_clock_epoch(ts: datetime) -> int:
     """Treat an Asia/Shanghai wall-clock minute as UTC epoch seconds.
 
@@ -148,8 +194,10 @@ def _wall_clock_epoch(ts: datetime) -> int:
 class DataService:
     def __init__(self, warehouse_root: str | Path):
         self.warehouse_root = Path(warehouse_root).resolve()
-        if not self.warehouse_root.exists():
-            raise FileNotFoundError(f"找不到行情仓库: {self.warehouse_root}")
+        # An empty (or not yet created) warehouse is a valid boot state.  Views
+        # are built as typed zero-row relations until the runtime collector or
+        # an offline backfill writes the first partition.
+        self.warehouse_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.con = duckdb.connect(database=":memory:")
         self.con.execute("SET threads = 4")
@@ -171,32 +219,61 @@ class DataService:
         path = self.warehouse_root.joinpath(*parts).as_posix().replace("'", "''")
         return path
 
+    def _dataset_has_files(self, dataset: str) -> bool:
+        directory = self.warehouse_root.joinpath(*dataset.split("."))
+        if not directory.is_dir():
+            return False
+        return any(directory.rglob("*.parquet"))
+
+    @staticmethod
+    def _empty_view_sql(dataset: str) -> str:
+        """Typed zero-row relation with the canonical columns of ``dataset``."""
+        columns = WAREHOUSE_COLUMNS[dataset]
+        select = ", ".join(
+            f'CAST(NULL AS {data_type}) AS "{name}"' for name, data_type in columns
+        )
+        return f"SELECT {select} WHERE FALSE"
+
     def _ensure_views(self) -> None:
         if self._views_ready:
             return
-        globs = {
-            "bars": self._glob("md", "bar", "**", "*.parquet"),
-            "minutes": self._glob("md", "intraday_minute", "**", "*.parquet"),
-            "quotes": self._glob("md", "quote_snapshot", "**", "*.parquet"),
-            "metrics": self._glob("md", "quote_metric", "**", "*.parquet"),
-            "instruments": self._glob("ref", "instrument", "**", "*.parquet"),
-            "trading_day": self._glob("ref", "trading_day", "**", "*.parquet"),
+        view_sources = {
+            "minutes": "md.intraday_minute",
+            "quotes": "md.quote_snapshot",
+            "metrics": "md.quote_metric",
+            "instruments": "ref.instrument",
+            "trading_day": "ref.trading_day",
         }
-        for name, pattern in globs.items():
-            self.con.execute(
-                f"CREATE OR REPLACE VIEW v_{name} AS "
-                f"SELECT * FROM read_parquet('{pattern}', union_by_name = true, hive_partitioning = true)"
-            )
+        for name, dataset in view_sources.items():
+            pattern = self._glob(*dataset.split("."), "**", "*.parquet")
+            if self._dataset_has_files(dataset):
+                body = (
+                    f"SELECT * FROM read_parquet('{pattern}', "
+                    "union_by_name = true, hive_partitioning = true)"
+                )
+            else:
+                body = self._empty_view_sql(dataset)
+            self.con.execute(f"CREATE OR REPLACE VIEW v_{name} AS {body}")
         # `md.bar` is the canonical daily+5m base table (only 1d exists in the
         # current snapshot).  All daily/factor/quote queries must stay on 1d
         # if a later on-demand 5m base backfill adds freq='5m' rows.
         # Derived periods (1w/1mo/1q/1y, 10m/15m/30m/60m, 1m/3m/5s) live in
         # schema/warehouse_views.sql's md.bar_all, not in this v_bars view.
-        self.con.execute(
-            f"CREATE OR REPLACE VIEW v_bars AS "
-            f"SELECT * FROM read_parquet('{globs['bars']}', union_by_name = true, hive_partitioning = true) "
-            "WHERE freq = '1d'"
-        )
+        if self._dataset_has_files("md.bar"):
+            pattern = self._glob("md", "bar", "**", "*.parquet")
+            self.con.execute(
+                f"CREATE OR REPLACE VIEW v_bars_raw AS "
+                f"SELECT * FROM read_parquet('{pattern}', union_by_name = true, hive_partitioning = true)"
+            )
+            self.con.execute(
+                "CREATE OR REPLACE VIEW v_bars AS "
+                "SELECT * FROM v_bars_raw WHERE freq = '1d'"
+            )
+        else:
+            self.con.execute("DROP VIEW IF EXISTS v_bars_raw")
+            self.con.execute(
+                f"CREATE OR REPLACE VIEW v_bars AS {self._empty_view_sql('md.bar')}"
+            )
         self.con.execute(
             """
             CREATE OR REPLACE VIEW v_turnover AS
@@ -205,6 +282,7 @@ class DataService:
                    max(value_num) FILTER (WHERE metric_code = 'ACTIVITY') AS activity_score,
                    max(value_num) FILTER (WHERE metric_code = 'VOL_RISE_SPEED') AS vol_rise_speed
             FROM v_metrics
+            WHERE trade_date = (SELECT max(trade_date) FROM v_quotes)
             GROUP BY instrument_id
             """
         )
@@ -239,9 +317,22 @@ class DataService:
             JOIN v_instruments i ON q.instrument_id = i.instrument_id
             LEFT JOIN v_turnover m ON q.instrument_id = m.instrument_id
             WHERE q.instrument_id IS NOT NULL AND q.last_price IS NOT NULL
+              AND q.trade_date = (SELECT max(trade_date) FROM v_quotes)
             """
         )
         self._views_ready = True
+
+    def refresh(self) -> dict[str, Any]:
+        """Rebuild views and drop caches after new Parquet partitions land."""
+        with self._lock:
+            self._views_ready = False
+            self._health_cache = None
+            self._bar_cache.clear()
+            self._adjust_mult_cache.clear()
+            self._quote_cache.clear()
+            self._momentum_cache = None
+            self._ensure_views()
+        return self.health()
 
     # ------------------------------------------------------------------
     # Query helpers
@@ -366,6 +457,10 @@ class DataService:
             "transport": "stdio-jsonl",
             "warehouseRoot": str(self.warehouse_root),
             "dataset": "tdxview-cn-a-share",
+            # False on a freshly-created (or empty) warehouse.  The renderer
+            # uses this to show the empty-state / ingest onboarding instead of
+            # firing factor and chart requests that need history.
+            "hasHistory": (_i(bars.get("n")) or 0) > 0,
             "asOf": _iso(as_of.get("d")),
             "firstDate": _iso(bars.get("first_date")),
             "lastDate": _iso(bars.get("last_date")),
@@ -941,6 +1036,195 @@ class DataService:
         if start is not None:
             df = df[df["trade_date"] >= pd.Timestamp(start)]
         return df.reset_index(drop=True)
+
+    def tradability_diagnostics(self) -> dict[str, Any]:
+        """Partial, read-only limit-hit diagnostics from raw daily bars.
+
+        Board-standard price limits only; current ST/退 names are excluded
+        because historical ST status and IPO no-limit windows are not in the
+        warehouse.  These counts are NOT applied to any backtest/gate.
+        """
+        with self._lock:
+            row = self.con.execute(
+                """
+                SELECT
+                    count(*) AS total_rows,
+                    sum(CASE WHEN is_uncertain THEN 1 ELSE 0 END) AS uncertain_name_rows,
+                    sum(CASE WHEN NOT is_uncertain AND close + 0.001 >= round(pre_close * (1 + rate), 2) THEN 1 ELSE 0 END) AS limit_up_candidates,
+                    sum(CASE WHEN NOT is_uncertain AND close - 0.001 <= round(pre_close * (1 - rate), 2) THEN 1 ELSE 0 END) AS limit_down_candidates
+                FROM (
+                    SELECT b.close, b.pre_close,
+                        CASE
+                            WHEN upper(coalesce(b.market_key, '')) = 'CN.BJ' THEN 0.30
+                            WHEN split_part(b.instrument_id, '.', 3) LIKE '300%'
+                              OR split_part(b.instrument_id, '.', 3) LIKE '301%'
+                              OR split_part(b.instrument_id, '.', 3) LIKE '688%'
+                              OR split_part(b.instrument_id, '.', 3) LIKE '689%' THEN 0.20
+                            ELSE 0.10
+                        END AS rate,
+                        (upper(coalesce(i.name, '')) LIKE '%ST%' OR coalesce(i.name, '') LIKE '%退%') AS is_uncertain
+                    FROM v_bars b
+                    LEFT JOIN v_instruments i ON i.instrument_id = b.instrument_id
+                    WHERE b.pre_close > 0 AND b.close > 0
+                ) t
+                """
+            ).fetchone()
+        total, uncertain, up, down = (int(value or 0) for value in row)
+        return {
+            "totalRows": total,
+            "uncertainNameRows": uncertain,
+            "limitUpCandidates": up,
+            "limitDownCandidates": down,
+            "limitUpShare": (up / total) if total else None,
+            "limitDownShare": (down / total) if total else None,
+            "appliedToBacktest": False,
+            "partial": True,
+            "methodNote": "按板块标准涨跌停比例与未复权 pre_close/close 识别候选；排除当前名称含 ST/退 的标的，因为历史 ST、IPO 无涨跌幅限制与精确分价规则尚未补齐。这是数据诊断，未进入任何 gate/回测执行层。",
+        }
+
+    def load_limit_flags(self, symbols: list[str], start: Any, end: Any) -> pd.DataFrame:
+        """Return daily board-standard limit candidates for a symbol/date slice."""
+        if not symbols:
+            return pd.DataFrame(columns=["instrument_id", "trade_date", "limit_up", "limit_down"])
+        with self._lock:
+            frame = self.con.execute(
+                """
+                WITH base AS (
+                    SELECT b.instrument_id, b.trade_date, b.close, b.pre_close, b.market_key,
+                        CASE
+                            WHEN upper(coalesce(b.market_key, '')) = 'CN.BJ' THEN 0.30
+                            WHEN split_part(b.instrument_id, '.', 3) LIKE '300%'
+                              OR split_part(b.instrument_id, '.', 3) LIKE '301%'
+                              OR split_part(b.instrument_id, '.', 3) LIKE '688%'
+                              OR split_part(b.instrument_id, '.', 3) LIKE '689%' THEN 0.20
+                            ELSE 0.10
+                        END AS rate,
+                        (upper(coalesce(i.name, '')) LIKE '%ST%' OR coalesce(i.name, '') LIKE '%退%') AS is_uncertain
+                    FROM v_bars b
+                    LEFT JOIN v_instruments i ON i.instrument_id = b.instrument_id
+                    WHERE b.pre_close > 0 AND b.close > 0
+                      AND b.trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+                      AND list_contains(?, b.instrument_id)
+                )
+                SELECT instrument_id, trade_date, rate, is_uncertain,
+                    CASE WHEN NOT is_uncertain AND close + 0.001 >= round(pre_close * (1 + rate), 2) THEN true ELSE false END AS limit_up,
+                    CASE WHEN NOT is_uncertain AND close - 0.001 <= round(pre_close * (1 - rate), 2) THEN true ELSE false END AS limit_down
+                FROM base
+                """,
+                [pd.Timestamp(start).date(), pd.Timestamp(end).date(), list(symbols)],
+            ).df()
+        if not frame.empty:
+            frame["trade_date"] = pd.to_datetime(frame["trade_date"])
+        return frame
+
+    def load_research_panel(self, universe_size: int = 300) -> dict[str, Any]:
+        """Build the corrected factor-research panel.
+
+        The universe is reconstructed every day from that day's traded amount
+        (top N, no look-ahead).  The membership rows are only a view: all
+        histories for the union of ever-selected symbols are loaded so that
+        rolling features and forward labels still work after a stock leaves
+        the daily top N.
+
+        Prices are HFQ-adjusted with the existing ex-rights chain.  HFQ is
+        prefix-stable (unlike QFQ), so deleting future rows does not change an
+        earlier adjusted price.  Volume is scaled inversely and amount is left
+        unchanged, preserving VWAP = amount / volume in the adjusted scale.
+        """
+        size = max(30, min(int(universe_size or 300), 1000))
+        as_of = self.health().get("asOf")
+        if not as_of:
+            raise LookupError("行情仓库无交易日数据")
+
+        with self._lock:
+            membership = self.con.execute(
+                """
+                WITH ranked AS (
+                    SELECT instrument_id, trade_date, amount,
+                           row_number() OVER (
+                               PARTITION BY trade_date
+                               ORDER BY amount DESC NULLS LAST, instrument_id
+                           ) AS rn
+                    FROM v_bars
+                    WHERE freq = '1d' AND amount IS NOT NULL AND close > 0
+                )
+                SELECT instrument_id, trade_date, amount, rn AS rank
+                FROM ranked
+                WHERE rn <= ?
+                ORDER BY trade_date, rn
+                """,
+                [size],
+            ).df()
+            if membership.empty:
+                raise LookupError("因子研究样本池为空")
+            membership["trade_date"] = pd.to_datetime(membership["trade_date"])
+            symbols = sorted(membership["instrument_id"].astype(str).unique().tolist())
+            bars = self.con.execute(
+                """
+                SELECT instrument_id, trade_date, open, high, low, close,
+                       pre_close, volume, amount
+                FROM v_bars
+                WHERE freq = '1d' AND list_contains(?, instrument_id)
+                ORDER BY instrument_id, trade_date
+                """,
+                [symbols],
+            ).df()
+            calendar = self.con.execute(
+                "SELECT DISTINCT trade_date FROM v_bars WHERE freq = '1d' ORDER BY trade_date"
+            ).df()["trade_date"]
+
+        if bars.empty:
+            raise LookupError("因子研究样本池为空")
+        bars["trade_date"] = pd.to_datetime(bars["trade_date"])
+        for col in ("open", "high", "low", "close", "pre_close", "volume", "amount"):
+            bars[col] = pd.to_numeric(bars[col], errors="coerce")
+        bars = bars.sort_values(["instrument_id", "trade_date"], kind="mergesort").reset_index(drop=True)
+
+        # Reuse the display layer's HFQ chain exactly, so chart and factor
+        # research cannot drift into two different adjustment definitions.
+        mult = np.ones(len(bars), dtype="float64")
+        for _, group in bars.groupby("instrument_id", sort=False):
+            mult[group.index.to_numpy()] = self._adjust_multipliers(group, "hfq").to_numpy(dtype="float64")
+        for col in ("open", "high", "low", "close"):
+            bars[col] = bars[col].astype("float64") * mult
+        bars["volume"] = bars["volume"].astype("float64") / mult
+        bars["_row_id"] = np.arange(len(bars), dtype="int64")
+
+        calendar = pd.DatetimeIndex(pd.to_datetime(calendar)).sort_values().unique()
+        bars["_label0"] = calendar_forward_label(bars, calendar, 1).to_numpy(dtype="float64")
+        bars = bars.drop(columns=["pre_close"])
+
+        frame = bars.merge(
+            membership[["instrument_id", "trade_date", "rank"]],
+            on=["instrument_id", "trade_date"],
+            how="inner",
+            sort=False,
+        )
+        if frame.empty:
+            raise LookupError("因子研究样本池没有有效日线")
+        frame = frame.sort_values(["trade_date", "rank"], kind="mergesort").reset_index(drop=True)
+        membership_dates = int(frame["trade_date"].nunique())
+        membership_counts = frame.groupby("trade_date").size()
+
+        names = self.names_for_symbols(symbols)
+        quotes = self.quote_map(symbols)
+        return {
+            "symbols": symbols,
+            "asOf": date.fromisoformat(str(as_of)),
+            "frame": frame,
+            "full_frame": bars,
+            "names": names,
+            "quotes": quotes,
+            "size": size,
+            "universeRule": "amount_top_n_pit",
+            "adjustment": "hfq",
+            "dataVersion": RESEARCH_DATA_VERSION,
+            "calendar": calendar,
+            "membershipDates": membership_dates,
+            "membershipPerDateMin": int(membership_counts.min()) if len(membership_counts) else 0,
+            "membershipPerDateMax": int(membership_counts.max()) if len(membership_counts) else 0,
+            "unionSymbols": len(symbols),
+        }
 
     def names_for_symbols(self, symbols: list[str]) -> dict[str, str]:
         if not symbols:

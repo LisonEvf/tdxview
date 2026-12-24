@@ -1,10 +1,10 @@
-"""Qlib Alpha158 factor research, ranking and cross-sectional backtests.
+"""Qlib Alpha158 + registered custom factor research and cross-sectional backtests.
 
-The service is read-only and runs inside the local stdio worker.  A typical
-research run uses a fixed liquid universe (latest-day turnover top 300).  The
-sample universe, unadjusted prices and fixed-horizon labels are deliberate,
-transparent modelling choices; they are documented in every response so the
-UI can show the same caveats next to the numbers.
+The service is read-only and runs inside the local stdio worker.  Factor
+research uses the historical PIT daily-amount universe and HFQ prices produced
+by ``DataService.load_research_panel``.  It still lacks delisted-history
+coverage and trading-constraint/style controls; every response documents those
+remaining caveats next to the numbers.
 """
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from data_service import DataService, _f, _i
+from data_service import DataService, RESEARCH_DATA_VERSION, _f, _i, calendar_forward_label
+from custom_factor_service import CustomFactorService
 from qlib_alpha158 import (
     FACTOR_COUNT,
     QLIB_VERSION,
@@ -42,6 +43,7 @@ DEFAULT_SNAPSHOT_FACTORS = [
 ]
 
 _FACTOR_COLUMNS = ["instrument_id", "trade_date", "open", "high", "low", "close", "volume", "amount"]
+_CACHE_SCHEMA_VERSION = 2
 _VALID_HORIZONS = {1, 5, 10, 20, 40}
 _VALID_TOP_PCT = {0.1, 0.2, 0.3, 0.5}
 DEFAULT_ROTATION_FACTORS = [
@@ -82,9 +84,15 @@ def _json_default(obj: Any) -> Any:
 
 
 class FactorService:
-    def __init__(self, data: DataService, cache_dir: str | Path | None = None):
+    def __init__(
+        self,
+        data: DataService,
+        cache_dir: str | Path | None = None,
+        custom_factors: CustomFactorService | None = None,
+    ):
         self.data = data
         self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.custom_factors = custom_factors
         if self.cache_dir:
             try:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -104,7 +112,11 @@ class FactorService:
     def _cache_path(self, kind: str, key: dict[str, Any]) -> Path | None:
         if not self.cache_dir:
             return None
-        raw = json.dumps({"v": 1, "kind": kind, "qlib": QLIB_VERSION, **key}, sort_keys=True, ensure_ascii=False)
+        raw = json.dumps(
+            {"v": _CACHE_SCHEMA_VERSION, "kind": kind, "qlib": QLIB_VERSION,
+             "researchDataVersion": RESEARCH_DATA_VERSION, **key},
+            sort_keys=True, ensure_ascii=False,
+        )
         digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
         return self.cache_dir / f"{kind}-{digest}.json"
 
@@ -137,6 +149,17 @@ class FactorService:
     def catalog(self) -> dict[str, Any]:
         return self._catalog
 
+    def available_factor_ids(self) -> set[str]:
+        ids = {str(item["id"]) for item in self._catalog.get("factors", [])}
+        if self.custom_factors is not None:
+            ids.update(
+                str(record["factorKey"]) for record in self.custom_factors.list_factors().get("factors", [])
+            )
+        return ids
+
+    def factor_meta(self, factor: str) -> dict[str, Any]:
+        return self._check_factor(factor)
+
     # ------------------------------------------------------------------
     # Sample universe and factors
     # ------------------------------------------------------------------
@@ -145,41 +168,51 @@ class FactorService:
         cached = self._samples.get(universe_size)
         if cached is not None:
             return cached
-        symbols, as_of_date = self.data.factor_universe(universe_size)
-        frame = self.data.load_factor_bars(symbols)
-        if frame.empty:
-            raise LookupError("因子样本池为空")
-        frame = frame.sort_values(["instrument_id", "trade_date"], kind="mergesort").reset_index(drop=True)
-        grouped = frame.groupby("instrument_id", sort=False)["close"]
-        next1 = grouped.shift(-1)
-        frame["_next1"] = next1
-        frame["_label0"] = grouped.shift(-2) / next1 - 1.0
-        names = self.data.names_for_symbols(symbols)
-        quotes = self.data.quote_map(symbols)
+        panel = self.data.load_research_panel(universe_size)
         sample = {
-            "symbols": symbols,
-            "asOf": as_of_date.isoformat(),
-            "frame": frame,
-            "names": names,
-            "quotes": quotes,
-            "size": len(symbols),
+            "symbols": panel["symbols"],
+            "asOf": panel["asOf"].isoformat(),
+            "frame": panel["frame"],
+            "full_frame": panel["full_frame"],
+            "names": panel["names"],
+            "quotes": panel["quotes"],
+            "size": panel["size"],
+            "universeRule": panel["universeRule"],
+            "adjustment": panel["adjustment"],
+            "dataVersion": panel["dataVersion"],
+            "calendar": panel["calendar"],
+            "universeLabel": f"每日成交额前 {panel['size']} 只 A 股（历史 PIT 动态样本池）",
+            "membershipDates": panel["membershipDates"],
+            "membershipPerDateMin": panel["membershipPerDateMin"],
+            "membershipPerDateMax": panel["membershipPerDateMax"],
+            "unionSymbols": panel["unionSymbols"],
         }
-        # Perfectly static warehouse: keep only a few universes in memory.
-        if len(self._samples) >= 3:
-            self._samples.pop(next(iter(self._samples)))
+        # A single PIT panel can hold millions of union-history rows.  Keeping
+        # several sizes alive (300/500/1000) can exceed the worker memory
+        # budget, so switching universe drops the old panel and its vectors.
+        if self._samples:
+            self._samples.clear()
+            self._factor_vectors.clear()
+            self._label_vectors.clear()
+            self._rotation_cache.clear()
         self._samples[universe_size] = sample
         return sample
 
     def _factor_vector(self, universe_size: int, factor: str) -> tuple[pd.Series, dict[str, Any]]:
-        meta = get_factor_meta(factor)
-        key = (universe_size, factor)
+        meta = self._check_factor(factor)
+        key = (universe_size, factor, self._factor_cache_token(meta))
         cached = self._factor_vectors.get(key)
         if cached is not None:
             self._factor_vectors.move_to_end(key)
             return cached, meta
         sample = self._sample(universe_size)
-        frame = sample["frame"][_FACTOR_COLUMNS]
-        series = compute_factor(frame, factor)
+        if meta.get("source") == "custom":
+            computed = self.custom_factors.evaluate_panel(sample["full_frame"], factor)
+        else:
+            full = sample["full_frame"][_FACTOR_COLUMNS]
+            computed = compute_factor(full, factor)
+            computed = pd.to_numeric(computed, errors="coerce").replace([np.inf, -np.inf], np.nan)
+        series = computed.iloc[sample["frame"]["_row_id"].to_numpy()].reset_index(drop=True)
         series = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
         self._factor_vectors[key] = series
         while len(self._factor_vectors) > 10:
@@ -192,12 +225,12 @@ class FactorService:
         if cached is not None:
             self._label_vectors.move_to_end(key)
             return cached
-        frame = self._sample(universe_size)["frame"]
+        sample = self._sample(universe_size)
+        full = sample["full_frame"]
         if horizon <= 0:
             raise ValueError("horizon 必须为正整数")
-        grouped = frame.groupby("instrument_id", sort=False)["close"]
-        label = grouped.shift(-(horizon + 1)) / frame["_next1"] - 1.0
-        label = pd.to_numeric(label, errors="coerce").replace([np.inf, -np.inf], np.nan)
+        full_label = calendar_forward_label(full, sample["calendar"], horizon)
+        label = full_label.iloc[sample["frame"]["_row_id"].to_numpy()].reset_index(drop=True)
         self._label_vectors[key] = label
         while len(self._label_vectors) > 8:
             self._label_vectors.popitem(last=False)
@@ -206,8 +239,43 @@ class FactorService:
     def _check_factor(self, factor: str) -> dict[str, Any]:
         try:
             return get_factor_meta(factor)
-        except KeyError as exc:
-            raise ValueError(str(exc)) from exc
+        except KeyError:
+            if self.custom_factors is not None:
+                try:
+                    return self.custom_factors.meta(factor)
+                except KeyError:
+                    pass
+            raise ValueError(f"未知因子：{factor}（Alpha158 传裸 ID；自研因子传完整的 OF_...@version）")
+
+    @staticmethod
+    def _factor_cache_token(meta: dict[str, Any]) -> str:
+        if meta.get("source") == "custom":
+            return f"custom:{meta.get('factorKey')}:{meta.get('formulaHash')}:{meta.get('warmup')}"
+        return f"alpha:{meta.get('id')}:{QLIB_VERSION}"
+
+    def custom_catalog(self) -> dict[str, Any]:
+        if self.custom_factors is None:
+            return {"count": 0, "factors": []}
+        return self.custom_factors.list_factors()
+
+    def invalidate_data_caches(self) -> None:
+        """Drop in-memory derived caches after the warehouse ``asOf`` moves.
+
+        Disk cache keys already include ``asOf``/``dailyBars``, but these
+        OrderedDicts/dicts are process-local and would otherwise keep serving
+        the pre-ingest panel, factor vectors, labels, expressions and rotation
+        results after ``DataService.refresh()``.
+        """
+        self._samples.clear()
+        self._factor_vectors.clear()
+        self._label_vectors.clear()
+        self._expr_cache.clear()
+        self._rotation_cache.clear()
+
+    def register_custom_factor(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.custom_factors is None:
+            raise ValueError("本实例未配置自研因子目录")
+        return self.custom_factors.register(payload)
 
     # ------------------------------------------------------------------
     # Single-symbol factor series and snapshot
@@ -215,7 +283,7 @@ class FactorService:
     def factor_series(self, symbol: str, factor: str, limit: int = 250) -> dict[str, Any]:
         meta = self._check_factor(factor)
         self.data._validate_symbol(symbol)
-        bars = self.data.ohlcv(symbol, "1D")
+        bars = self.data.ohlcv(symbol, "1D", adjust="hfq")
         # Build with simple comprehensions (clearer and faster than row loops).
         frame = pd.DataFrame(
             {
@@ -230,7 +298,10 @@ class FactorService:
             }
         )
         frame["trade_date"] = pd.to_datetime(frame["trade_date"])
-        values = compute_factor(frame, factor).to_numpy(dtype="float64")
+        if meta.get("source") == "custom":
+            values = self.custom_factors.evaluate_series(frame, factor).to_numpy(dtype="float64")
+        else:
+            values = compute_factor(frame, factor).to_numpy(dtype="float64")
         dates = frame["trade_date"].dt.strftime("%Y-%m-%d").to_numpy()
         closes = frame["close"].to_numpy(dtype="float64")
         valid = np.isfinite(values)
@@ -255,6 +326,8 @@ class FactorService:
             "symbol": symbol,
             "name": bars.get("name"),
             "factor": meta,
+            "dataVersion": RESEARCH_DATA_VERSION,
+            "adjustment": bars.get("meta", {}).get("adjustType", "hfq"),
             "points": points,
             "stats": stats,
             "coverage": _f(valid.mean()),
@@ -265,13 +338,13 @@ class FactorService:
         ids = []
         for fid in factor_ids or DEFAULT_SNAPSHOT_FACTORS:
             try:
-                get_factor_meta(fid)
+                self._check_factor(fid)
                 ids.append(fid)
-            except KeyError:
+            except ValueError:
                 continue
         if not ids:
             ids = list(DEFAULT_SNAPSHOT_FACTORS)
-        bars = self.data.ohlcv(symbol, "1D")
+        bars = self.data.ohlcv(symbol, "1D", adjust="hfq")
         frame = pd.DataFrame(
             {
                 "instrument_id": symbol,
@@ -288,8 +361,12 @@ class FactorService:
         dates = frame["trade_date"].dt.strftime("%Y-%m-%d").to_numpy()
         items = []
         for fid in ids:
-            meta = get_factor_meta(fid)
-            series = pd.to_numeric(compute_factor(frame, fid), errors="coerce").replace([np.inf, -np.inf], np.nan)
+            meta = self._check_factor(fid)
+            if meta.get("source") == "custom":
+                series = self.custom_factors.evaluate_series(frame, fid)
+            else:
+                series = compute_factor(frame, fid)
+            series = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
             valid = series.dropna()
             value = _f(valid.iloc[-1]) if len(valid) else None
             previous = _f(valid.iloc[-2]) if len(valid) > 1 else None
@@ -322,6 +399,8 @@ class FactorService:
             "symbol": symbol,
             "name": bars.get("name"),
             "asOf": dates[-1] if len(dates) else None,
+            "dataVersion": RESEARCH_DATA_VERSION,
+            "adjustment": bars.get("meta", {}).get("adjustType", "hfq"),
             "items": items,
             "method": {
                 "zscoreWindow": "最近 250 个有效交易日（单标的自身历史）",
@@ -363,12 +442,14 @@ class FactorService:
         limit: int = 30,
     ) -> dict[str, Any]:
         meta = self._check_factor(factor)
+        factor_token = self._factor_cache_token(meta)
         universe_size = max(30, min(int(universe_size or 300), 1000))
         window = max(20, min(int(window or 120), 300))
         limit = max(5, min(int(limit or 30), 100))
         as_of = self.data.health().get("asOf")
         cache_key = {
             "factor": factor,
+            "factorDefinition": factor_token,
             "universe": universe_size,
             "window": window,
             "asOf": as_of,
@@ -468,9 +549,16 @@ class FactorService:
         result = {
             "factor": meta,
             "asOf": as_of,
+            "dataVersion": sample["dataVersion"],
             "sample": {
                 "size": sample["size"],
-                "universeLabel": f"最新交易日成交额前 {sample['size']} 只 A 股（固定样本池）",
+                "universeLabel": sample["universeLabel"],
+                "universeRule": sample["universeRule"],
+                "adjustment": sample["adjustment"],
+                "unionSymbols": sample["unionSymbols"],
+                "membershipDates": sample["membershipDates"],
+                "membershipPerDateMin": sample["membershipPerDateMin"],
+                "membershipPerDateMax": sample["membershipPerDateMax"],
                 "window": window,
                 "evalDays": len(ic),
                 "firstEvalDate": ic.index[0].strftime("%Y-%m-%d"),
@@ -491,13 +579,13 @@ class FactorService:
             "quantiles": quantiles,
             "ranking": ranking_all[:limit],
             "method": {
-                "source": "Microsoft Qlib Alpha158 · raw feature",
+                "source": "自研公式 · full-window warmup" if meta.get("source") == "custom" else "Microsoft Qlib Alpha158 · raw feature",
                 "label": "Ref($close, -2) / Ref($close, -1) - 1（Qlib Alpha158 日频标签）",
                 "ic": "每个交易日截面上的 Spearman RankIC；ICIR = IC 均值 / IC 标准差（未年化）",
                 "quantiles": "每个交易日按因子值等频分 5 组，统计下一日 Qlib 标签的均值；多空 = Q5 − Q1",
-                "universe": "固定使用最新交易日成交额前 N 只 A 股，历史评价存在幸存者偏差",
-                "adjustment": "仓库日线为未复权价格（adjust_type = none）",
-                "warning": "因子统计仅用于本地研究，不预测未来收益，也不构成任何投资建议。",
+                "universe": "每个交易日按当日成交额取前 N 只 A 股（历史 PIT）；仓库仅含当前上市标的，退市股缺失，幸存者偏差未完全消除",
+                "adjustment": "后复权价格（HFQ，成交量反向调整、成交额不变）；未剔除停牌、涨跌停、ST",
+                "warning": "因子统计仅用于本地研究，不预测未来收益，也不构成任何投资建议；未完成行业/市值中性化。",
             },
         }
         self._cache_set("detail", cache_key, result)
@@ -517,6 +605,7 @@ class FactorService:
         window: int = 120,
     ) -> dict[str, Any]:
         meta = self._check_factor(factor)
+        factor_token = self._factor_cache_token(meta)
         horizon = int(horizon)
         if horizon not in _VALID_HORIZONS:
             raise ValueError("horizon 仅支持 1/5/10/20/40 个交易日")
@@ -531,6 +620,7 @@ class FactorService:
         as_of = self.data.health().get("asOf")
         cache_key = {
             "factor": factor,
+            "factorDefinition": factor_token,
             "horizon": horizon,
             "topPct": top_pct,
             "costBps": cost_bps,
@@ -642,6 +732,7 @@ class FactorService:
 
         result = {
             "factor": meta,
+            "dataVersion": sample["dataVersion"],
             "params": {
                 "horizon": horizon,
                 "topPct": top_pct,
@@ -668,13 +759,13 @@ class FactorService:
             "periods": periods,
             "latestHoldings": last_holdings,
             "method": {
-                "signal": "调仓日按 Qlib Alpha158 原始因子值从高到低排序",
+                "signal": "调仓日按因子值从高到低排序（Alpha158 与自研因子均使用后复权、PIT 样本池）",
                 "portfolio": f"做多因子值最高的 {int(top_pct * 100)}%（等权），每 {horizon} 个交易日调仓",
                 "execution": "按信号日下一收盘价建仓，持有 horizon 个交易日后收盘退出；收益来自 close[t+1+h]/close[t+1]-1",
                 "cost": f"每次调仓按组合扣减 {cost_bps:g}bp 双边成本假设（不单独建模冲击成本/滑点）",
-                "benchmark": "同一样本池、同一持有期的等权组合（不计交易成本）",
-                "universe": f"固定使用最新交易日成交额前 {universe_size} 只 A 股，历史回测存在幸存者偏差与样本外风险",
-                "adjustment": "未复权价格，未剔除停牌、涨跌停、ST 等交易约束",
+                "benchmark": "同一 PIT 日度样本池、同一持有期的等权组合（不计交易成本）",
+                "universe": f"每个交易日按当日成交额取前 {universe_size} 只 A 股（历史 PIT）；仓库仅含当前上市标的，退市股缺失，幸存者偏差未完全消除",
+                "adjustment": "后复权价格（HFQ，成交量反向调整、成交额不变）；未剔除停牌、涨跌停、ST 等交易约束",
                 "warning": "回测结果仅用于本地研究，不代表未来收益，也不构成投资建议。",
             },
         }
@@ -725,6 +816,9 @@ class FactorService:
         for fid in ids:
             self._check_factor(fid)
         ids = sorted(ids)
+        factor_definitions = tuple(
+            self._factor_cache_token(self._check_factor(fid)) for fid in ids
+        )
 
         horizon = int(horizon)
         if horizon not in _VALID_HORIZONS:
@@ -746,6 +840,7 @@ class FactorService:
         as_of = self.data.health().get("asOf")
         cache_key = {
             "factors": ids,
+            "factorDefinitions": list(factor_definitions),
             "horizon": horizon,
             "topPct": top_pct,
             "costBps": cost_bps,
@@ -757,7 +852,7 @@ class FactorService:
             "asOf": as_of,
         }
         cache_memory_key = (
-            tuple(ids), horizon, top_pct, cost_bps, universe_size,
+            tuple(ids), factor_definitions, horizon, top_pct, cost_bps, universe_size,
             rolling_window, top_k_factors, signal_lag, window, as_of,
         )
         if cache_memory_key in self._rotation_cache:
@@ -878,16 +973,7 @@ class FactorService:
             last_selected_ids = selected_ids
 
             mask = base["trade_date"] == dt
-            day_base = base.loc[mask].copy()
-            day_base = day_base[day_base["_label"].notna()].copy()
-            day_base = day_base.reset_index(drop=True)
-            if len(day_base) < 20:
-                continue
-            bench = float(day_base["_label"].mean())
-
-            gross = 0.0
-            net = 0.0
-            selected_count = 0
+            day_all = base.loc[mask].copy().reset_index(drop=True)
             active = bool(selected_meta)
             if active:
                 score_parts: list[pd.Series] = []
@@ -896,7 +982,17 @@ class FactorService:
                     score_parts.append(values.rank(pct=True))
                 score_frame = pd.concat(score_parts, axis=1)
                 composite = score_frame.mean(axis=1, skipna=True)
-                day_base["_score"] = composite.to_numpy(dtype="float64")
+                day_all["_score"] = composite.to_numpy(dtype="float64")
+
+            day_base = day_all[day_all["_label"].notna()].copy()
+            if len(day_base) < 20:
+                continue
+            bench = float(day_base["_label"].mean())
+
+            gross = 0.0
+            net = 0.0
+            selected_count = 0
+            if active:
                 selected_cross = (
                     day_base.replace([np.inf, -np.inf], np.nan)
                     .dropna(subset=["_score", "_label"])
@@ -1002,6 +1098,7 @@ class FactorService:
 
         result = {
             "asOf": as_of,
+            "dataVersion": sample["dataVersion"],
             "params": {
                 "factors": ids,
                 "horizon": horizon,
@@ -1055,10 +1152,10 @@ class FactorService:
                 ),
                 "execution": "沿用现有回测：信号日下一收盘价建仓，持有 horizon 个交易日后收盘退出；收益为 close[t+h+1]/close[t+1]-1。",
                 "cost": f"每个有效调仓期从多头组合毛收益中扣 {cost_bps:g}bp 双边成本；现金期不收费。",
-                "benchmark": "同一固定样本池、同一持有期的等权组合（不计成本）。",
-                "universe": f"固定使用最新交易日成交额前 {universe_size} 只 A 股；历史回测存在幸存者偏差与样本外风险。",
-                "adjustment": "未复权价格，未剔除停牌、涨跌停、ST 等交易约束。",
-                "warning": "错位只规避了 IC 选择窗口的直接前视；固定最新样本池、参数与候选集均可能带来选择偏差。结果仅供本地研究，不构成投资建议。",
+                "benchmark": "同一 PIT 日度样本池、同一持有期的等权组合（不计成本）。",
+                "universe": f"每个交易日按当日成交额取前 {universe_size} 只 A 股（历史 PIT）；仓库仅含当前上市标的，退市股缺失，幸存者偏差未完全消除。",
+                "adjustment": "后复权价格（HFQ，成交量反向调整、成交额不变）；未剔除停牌、涨跌停、ST 等交易约束。",
+                "warning": "错位只规避了 IC 选择窗口的直接前视；PIT 动态样本池仍缺退市/交易约束/行业风格控制，参数与候选集仍可能带来选择偏差。结果仅供本地研究，不构成投资建议。",
             },
         }
         self._rotation_cache[cache_memory_key] = result

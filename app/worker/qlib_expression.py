@@ -42,6 +42,7 @@ from qlib_alpha158 import (
     _rsquare,
     _slope,
     compute_factor,
+    get_factor_meta,
 )
 
 MAX_EXPRESSION_LENGTH = 1000
@@ -706,9 +707,137 @@ def evaluate_values(frame: pd.DataFrame, expression: str) -> np.ndarray:
     return evaluate_expression(frame, expression).values.to_numpy(dtype="float64")
 
 
+_WARMUP_ROLLING_UNARY = {
+    "Mean", "Sum", "Std", "Var", "Skew", "Kurt", "Max", "Min", "Med",
+    "Rank", "Count", "IdxMax", "IdxMin", "Quantile", "Mad", "WMA",
+    "Slope", "Rsquare", "Resi",
+}
+_WARMUP_ROLLING_PAIR = {"Corr", "Cov"}
+_FACTOR_WARMUP_CACHE: dict[str, int] = {}
+_FACTOR_WARMUP_STACK: set[str] = set()
+
+
+def _warmup_constant(node: ast.AST) -> int | float | None:
+    """Best-effort literal numeric evaluation for a window/offset argument."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        value = _warmup_constant(node.operand)
+        if value is None:
+            return None
+        return value if isinstance(node.op, ast.UAdd) else -value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
+        left = _warmup_constant(node.left)
+        right = _warmup_constant(node.right)
+        if left is None or right is None:
+            return None
+        try:
+            with np.errstate(all="ignore"):
+                if isinstance(node.op, ast.Add):
+                    return left + right
+                if isinstance(node.op, ast.Sub):
+                    return left - right
+                if isinstance(node.op, ast.Mult):
+                    return left * right
+                if isinstance(node.op, ast.Div):
+                    return left / right
+                return left ** right
+        except (ArithmeticError, ValueError, OverflowError):
+            return None
+    return None
+
+
+def _factor_warmup(fid: str) -> int:
+    fid = fid.upper()
+    if fid in _FACTOR_WARMUP_CACHE:
+        return _FACTOR_WARMUP_CACHE[fid]
+    if fid in _FACTOR_WARMUP_STACK:
+        return 1
+    _FACTOR_WARMUP_STACK.add(fid)
+    try:
+        meta = get_factor_meta(fid)
+        expression = meta.get("expression")
+        value = expression_warmup(expression) if expression else max(1, int(meta.get("window") or 1))
+    finally:
+        _FACTOR_WARMUP_STACK.discard(fid)
+    _FACTOR_WARMUP_CACHE[fid] = max(1, int(value))
+    return _FACTOR_WARMUP_CACHE[fid]
+
+
+def expression_warmup(expression: str) -> int:
+    """Minimum number of rows needed for a full-window value (first valid row = warmup - 1).
+
+    The evaluator itself follows Qlib's ``min_periods=1`` semantics. Research
+    factors that opt into full-window warmup use this helper to mask earlier
+    rows per instrument. It understands nested rolling calls and references
+    to Alpha158 factor IDs. ``window=0`` (expanding) adds no finite warmup.
+    """
+    prepared, _fields, _factors, lookahead_static = _normalise_script(expression)
+    if lookahead_static:
+        raise ValueError("表达式包含未来引用，不能登记为因子")
+    tree = ast.parse(prepared, mode="eval")
+
+    def walk(node: ast.AST) -> int:
+        if isinstance(node, ast.Expression):
+            return walk(node.body)
+        if isinstance(node, ast.Constant):
+            return 1
+        if isinstance(node, ast.Name):
+            name = node.id.upper()
+            if name in _FACTOR_SET:
+                return _factor_warmup(name)
+            return 1
+        if isinstance(node, ast.BinOp):
+            return max(walk(node.left), walk(node.right))
+        if isinstance(node, ast.UnaryOp):
+            return walk(node.operand)
+        if isinstance(node, ast.BoolOp):
+            return max((walk(v) for v in node.values), default=1)
+        if isinstance(node, ast.Compare):
+            return max([walk(node.left), *[walk(c) for c in node.comparators]])
+        if isinstance(node, ast.IfExp):
+            return max(walk(node.test), walk(node.body), walk(node.orelse))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            name = _OP_ALIASES.get(node.func.id.lower())
+            if name is None:
+                raise ValueError(f"不支持的 Qlib 算子/函数: {node.func.id}")
+            args = [walk(arg) for arg in node.args]
+            base = max(args, default=1)
+            if name in {"Ref", "Delta"}:
+                value = _warmup_constant(node.args[1]) if len(node.args) >= 2 else None
+                if value is None:
+                    raise ValueError(f"{name} 的偏移必须是常数")
+                if value < 0:
+                    raise ValueError("表达式包含未来引用")
+                return args[0] + int(math.ceil(value))
+            if name in _WARMUP_ROLLING_UNARY or name in _WARMUP_ROLLING_PAIR or name == "EMA":
+                idx = 2 if name in _WARMUP_ROLLING_PAIR else 1
+                value = _warmup_constant(node.args[idx]) if len(node.args) > idx else None
+                if value is None:
+                    raise ValueError(f"{name} 的窗口必须是常数")
+                if value < 0:
+                    raise ValueError("滚动窗口不能为负数")
+                if name == "EMA":
+                    if 0 < value < 1 or value == 0:
+                        return base
+                    return base + int(math.ceil(value)) - 1
+                if value == 0:
+                    return base
+                if name in _WARMUP_ROLLING_PAIR:
+                    return max(args[0], args[1]) + int(math.ceil(value)) - 1
+                return args[0] + int(math.ceil(value)) - 1
+            return base
+        if isinstance(node, ast.Attribute) or isinstance(node, ast.Subscript):
+            raise ValueError("表达式包含不支持的语法")
+        return 1
+
+    return max(1, int(walk(tree)))
+
+
 __all__ = [
     "MAX_EXPRESSION_LENGTH",
     "ExpressionResult",
     "evaluate_expression",
     "evaluate_values",
+    "expression_warmup",
 ]

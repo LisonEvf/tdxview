@@ -14,7 +14,7 @@ WORKER_DIR = APP_DIR / "worker"
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
-from data_service import DataService  # noqa: E402
+from data_service import DataService, calendar_forward_label  # noqa: E402
 from factor_service import DEFAULT_ROTATION_FACTORS, FactorService  # noqa: E402
 from research_service import DEFAULT_RESEARCH_PARAMS, ResearchService  # noqa: E402
 
@@ -185,6 +185,10 @@ class MarketDataServiceTests(unittest.TestCase):
         values = [row["factorValue"] for row in detail["ranking"]]
         self.assertEqual(values, sorted(values, reverse=True))
         self.assertEqual(detail["ranking"][0]["rank"], 1)
+        self.assertEqual(detail["dataVersion"], "rd_hfq_pit_amount_v1")
+        self.assertEqual(detail["sample"]["universeRule"], "amount_top_n_pit")
+        self.assertEqual(detail["sample"]["adjustment"], "hfq")
+        self.assertIn("历史 PIT", detail["sample"]["universeLabel"])
 
     def test_backtest_accounting_identity_and_caching(self) -> None:
         result = self.fs.backtest("ROC20", horizon=5, top_pct=0.2, cost_bps=20, universe_size=120, window=60)
@@ -376,6 +380,14 @@ class MarketDataServiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fs.factor_rotation(factors=[f"ROC{w}" for w in range(5, 30)])
 
+    def test_factor_rotation_handles_partial_label_cross_section(self) -> None:
+        result = self.fs.factor_rotation(
+            ["ROC20"], horizon=1, universe_size=300, window=60,
+            rolling_window=10, top_k_factors=1,
+        )
+        self.assertGreater(len(result["periods"]), 0)
+        self.assertEqual(result["params"]["horizon"], 1)
+
     def test_research_split_has_purge_gaps_and_locked_holdout(self) -> None:
         dates = [pd.Timestamp(value) for value in pd.bdate_range("2025-01-02", periods=240)]
         split = ResearchService._split_dates(dates, 240, 0.5, 0.25, purge=6)
@@ -500,6 +512,60 @@ class MarketDataServiceTests(unittest.TestCase):
         self.assertEqual(catalog["count"], 158)
         self.assertEqual(len(catalog["factors"]), 158)
         self.assertEqual(sum(g["count"] for g in catalog["groups"]), 158)
+
+    def test_research_panel_is_pit_hfq_and_dynamic(self) -> None:
+        panel = self.ds.load_research_panel(30)
+        self.assertEqual(panel["dataVersion"], "rd_hfq_pit_amount_v1")
+        self.assertEqual(panel["adjustment"], "hfq")
+        self.assertEqual(panel["universeRule"], "amount_top_n_pit")
+        self.assertEqual(panel["membershipDates"], 725)
+        self.assertEqual(panel["membershipPerDateMin"], 30)
+        self.assertEqual(panel["membershipPerDateMax"], 30)
+        self.assertGreater(panel["unionSymbols"], 30)
+        self.assertEqual(len(panel["calendar"]), 725)
+
+        frame = panel["frame"]
+        full = panel["full_frame"]
+        self.assertEqual(len(frame), 30 * 725)
+        self.assertTrue(frame["_row_id"].is_unique)
+        self.assertTrue((frame["_row_id"] >= 0).all())
+        self.assertLess(int(frame["_row_id"].max()), len(full))
+        # Dynamic membership must not be the latest-day top 30 projected backwards.
+        first = set(frame.loc[frame["trade_date"] == frame["trade_date"].min(), "instrument_id"])
+        last = set(frame.loc[frame["trade_date"] == frame["trade_date"].max(), "instrument_id"])
+        self.assertNotEqual(first, last)
+        self.assertTrue(frame["_label0"].notna().any())
+
+    def test_hfq_multiplier_is_prefix_stable_but_qfq_is_not(self) -> None:
+        full = pd.DataFrame({"close": [10.0, 5.0, 6.0, 6.3], "pre_close": [None, 5.0, 5.9, 6.2]})
+        prefix = full.iloc[:2].reset_index(drop=True)
+        hfq_full = self.ds._adjust_multipliers(full, "hfq")
+        hfq_prefix = self.ds._adjust_multipliers(prefix, "hfq")
+        self.assertTrue(hfq_full.iloc[:2].reset_index(drop=True).equals(hfq_prefix))
+        qfq_full = self.ds._adjust_multipliers(full, "qfq")
+        qfq_prefix = self.ds._adjust_multipliers(prefix, "qfq")
+        self.assertFalse(qfq_full.iloc[:2].reset_index(drop=True).equals(qfq_prefix))
+
+    def test_calendar_forward_label_does_not_bridge_missing_bars(self) -> None:
+        calendar = pd.bdate_range("2025-01-01", periods=6)
+        frame = pd.DataFrame(
+            {
+                "instrument_id": ["X"] * 5,
+                "trade_date": [calendar[0], calendar[1], calendar[3], calendar[4], calendar[5]],
+                "close": [10.0, 11.0, 13.0, 14.0, 15.0],
+            }
+        )
+        labels = calendar_forward_label(frame, calendar, 1)
+        self.assertTrue(pd.isna(labels.iloc[0]))
+        self.assertTrue(pd.isna(labels.iloc[1]))
+        self.assertAlmostEqual(float(labels.iloc[2]), 15.0 / 14.0 - 1.0)
+        self.assertTrue(pd.isna(labels.iloc[4]))
+
+    def test_switch_universe_drops_old_factor_panel_cache(self) -> None:
+        self.fs._sample(30)
+        self.fs._sample(60)
+        self.assertEqual(list(self.fs._samples), [60])
+        self.assertEqual(len(self.fs._factor_vectors), 0)
 
 
 if __name__ == "__main__":
