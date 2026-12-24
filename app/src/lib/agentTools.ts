@@ -14,7 +14,7 @@ export const AGENT_TOOLS: LlmToolDefinition[] = [
     function: {
       name: 'search_factors',
       description:
-        '在 158 个内置 Qlib Alpha158 因子中按 ID、中文标题、描述、表达式或分类搜索，返回精简元数据。确定候选因子 ID 时先用它，不要凭空编造。',
+        '在 158 个内置 Qlib Alpha158 因子和已登记的自研 OF_...@version 因子中按 ID、中文标题、描述、表达式或分类搜索，返回精简元数据。确定候选因子 ID 时先用它，不要凭空编造。',
       parameters: {
         type: 'object',
         properties: {
@@ -35,7 +35,7 @@ export const AGENT_TOOLS: LlmToolDefinition[] = [
       parameters: {
         type: 'object',
         properties: {
-          factor: { type: 'string', description: '因子 ID，例如 ROC20、RSQR20。' },
+          factor: { type: 'string', description: '因子 ID：Alpha158 如 ROC20；自研必须写完整 OF_...@version。' },
           window: { type: 'integer', minimum: 20, maximum: 300, description: '评价最近多少个有效交易日，默认 120。' },
           limit: { type: 'integer', minimum: 5, maximum: 60, description: '最新截面排名行数，默认 30。' },
         },
@@ -57,7 +57,7 @@ export const AGENT_TOOLS: LlmToolDefinition[] = [
             type: 'array',
             items: { type: 'string' },
             maxItems: 24,
-            description: '候选因子 ID，最多 24 个。省略时用系统默认的 16 个跨类别候选。',
+            description: '候选因子 ID，最多 24 个；可混用 Alpha158 与已登记 OF_...@version。省略时用系统默认的 16 个跨类别候选。',
           },
           horizon: { type: 'integer', enum: [1, 5, 10, 20, 40], description: '持有/调仓周期（交易日），默认 5。' },
           topPct: { type: 'number', enum: [0.1, 0.2, 0.3, 0.5], description: '每期做多综合排名最高的比例，默认 0.2。' },
@@ -79,7 +79,7 @@ export const AGENT_TOOLS: LlmToolDefinition[] = [
       parameters: {
         type: 'object',
         properties: {
-          factor: { type: 'string', description: '因子 ID，例如 ROC20。' },
+          factor: { type: 'string', description: '因子 ID：Alpha158 如 ROC20；自研必须写完整 OF_...@version。' },
           horizon: { type: 'integer', enum: [1, 5, 10, 20, 40], description: '持有周期，默认 5。' },
           topPct: { type: 'number', enum: [0.1, 0.2, 0.3, 0.5], description: '做多头部比例，默认 0.2。' },
           costBps: { type: 'number', minimum: 0, maximum: 200, description: '每期成本（bp），默认 20。' },
@@ -120,7 +120,7 @@ export const AGENT_TOOLS: LlmToolDefinition[] = [
         type: 'object',
         properties: {
           symbol: { type: 'string', description: '标的 ID，CN.SH.600519 形式。' },
-          factor: { type: 'string', description: '因子 ID，例如 ROC20。' },
+          factor: { type: 'string', description: '因子 ID：Alpha158 如 ROC20；自研必须写完整 OF_...@version。' },
           limit: { type: 'integer', minimum: 20, maximum: 250, description: '返回最近多少个有效点，默认 120。' },
         },
         required: ['symbol', 'factor'],
@@ -159,6 +159,20 @@ export const AGENT_TOOLS: LlmToolDefinition[] = [
           limit: { type: 'integer', minimum: 1, maximum: 15, description: '最多返回多少个，默认 5。' },
         },
         required: ['query'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_research_state',
+      description: '只读读取研究台账摘要：legacy 自动研究轮次/trial/自动闸门、P2 严格批次列表与最新批次的候选级 gate/约束超额、当前快照留出消费状态、下一步 brief、失败记忆与人工假设卡。用于避免重复试验、判断下一步。legacy auto 已看过留出，不是严格 holdout 验收。',
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: { type: 'integer', minimum: 1, maximum: 8, description: '读取最近多少轮摘要，默认 5。' },
+        },
         additionalProperties: false,
       },
     },
@@ -218,23 +232,46 @@ function pickMeta(item: AnyRecord): AnyRecord {
     window: item.window,
     expression: item.expression,
     description: item.description,
+    source: item.source,
+    priorSign: item.priorSign,
+    horizon: item.horizon,
+    warmup: item.warmup,
+    formulaHash: item.formulaHash,
   };
 }
 
 async function toolSearchFactors(args: AnyRecord): Promise<AnyRecord> {
   const query = argString(args, 'query', true) || '';
   const limit = argInt(args, 'limit', 1, 12, 6)!;
-  const catalog = (await window.tdxview.request('factor_catalog', {})) as AnyRecord;
+  const [catalog, custom] = await Promise.all([
+    window.tdxview.request('factor_catalog', {}) as Promise<AnyRecord>,
+    window.tdxview.request('custom_factor_list', {}) as Promise<AnyRecord>,
+  ]);
   const categoryLabel: Record<string, string> = {};
   for (const group of catalog.groups || []) categoryLabel[String(group.id)] = String(group.label);
   const needle = query.trim().toLowerCase();
-  let matches: AnyRecord[] = (catalog.factors || []).map((factor: AnyRecord) => ({
+  const builtin: AnyRecord[] = (catalog.factors || []).map((factor: AnyRecord) => ({
     ...factor,
     categoryLabel: categoryLabel[String(factor.category)] || String(factor.category || ''),
   }));
+  const customFactors: AnyRecord[] = (custom.factors || []).map((factor: AnyRecord) => ({
+    id: factor.factorKey,
+    title: factor.name,
+    category: 'custom',
+    categoryLabel: '自研',
+    window: null,
+    expression: factor.formula,
+    description: factor.hypothesis || '',
+    source: 'custom',
+    priorSign: factor.priorSign,
+    horizon: factor.horizon,
+    warmup: factor.warmup,
+    formulaHash: factor.formulaHash,
+  }));
+  let matches: AnyRecord[] = [...builtin, ...customFactors];
   if (needle) {
     matches = matches.filter((factor: AnyRecord) =>
-      [factor.id, factor.title, factor.description, factor.expression, factor.categoryLabel]
+      [factor.id, factor.title, factor.description, factor.expression, factor.categoryLabel, factor.source]
         .some((text: unknown) => String(text || '').toLowerCase().includes(needle)),
     );
   }
@@ -246,7 +283,7 @@ async function toolSearchFactors(args: AnyRecord): Promise<AnyRecord> {
       meta.categoryLabel = factor.categoryLabel;
       return meta;
     }),
-    hint: '这是精简目录；具体历史预测能力请用 get_factor_detail 或 run_factor_rotation 验证。',
+    hint: '这是内置+已登记自研的精简目录；具体历史预测能力请用 get_factor_detail 或 run_factor_rotation 验证。自研因子的 factorKey 必须带 @version。',
   };
 }
 
@@ -417,6 +454,93 @@ async function toolSearchSymbols(args: AnyRecord): Promise<AnyRecord> {
   };
 }
 
+async function toolResearchState(args: AnyRecord): Promise<AnyRecord> {
+  const limit = argInt(args, 'limit', 1, 8, 5)!;
+  const [state, p2, holdout, brief, memory, hypotheses, g0b, tradability] = await Promise.all([
+    window.tdxview.request('factor_research_state', { limit }) as Promise<AnyRecord>,
+    window.tdxview.request('factor_research_p2_list', {}) as Promise<AnyRecord>,
+    window.tdxview.request('factor_research_p2_holdout_status', {}) as Promise<AnyRecord>,
+    window.tdxview.request('factor_research_p2_brief', {}) as Promise<AnyRecord>,
+    window.tdxview.request('factor_research_p2_memory', {}) as Promise<AnyRecord>,
+    window.tdxview.request('factor_research_hypothesis_list', {}) as Promise<AnyRecord>,
+    window.tdxview.request('factor_research_g0b_audit', {}) as Promise<AnyRecord>,
+    window.tdxview.request('factor_research_tradability_diagnostics', {}) as Promise<AnyRecord>,
+  ]);
+  let latestBatchDetail: AnyRecord | null = null;
+  const batchList = Array.isArray(p2.batches) ? p2.batches : [];
+  if (batchList.length) {
+    try {
+      const detail = await window.tdxview.request('factor_research_p2_detail', { batchId: batchList[0].batchId }) as AnyRecord;
+      const candidates = Array.isArray(detail.screen?.candidates) ? detail.screen.candidates : [];
+      latestBatchDetail = {
+        batchId: batchList[0].batchId,
+        stage: batchList[0].stage,
+        counts: detail.screen?.counts || null,
+        candidates: candidates.slice(0, Math.max(6, limit * 2)).map((candidate: AnyRecord) => ({
+          id: candidate.id,
+          name: candidate.name,
+          kind: candidate.kind,
+          status: candidate.status,
+          gatePassed: candidate.gate?.passed,
+          gateFailed: candidate.gate?.failed || [],
+          totalChecks: candidate.gate?.totalChecks,
+          validationIc: candidate.validation?.icMean,
+          validationIcir: candidate.validation?.icir,
+          baseExcess: candidate.validationBacktest?.excessTotalReturn,
+          entryConstrainedExcess: candidate.validationBacktestEntryConstrained?.excessTotalReturn ?? null,
+          exitDelayedExcess: candidate.validationBacktestExitDelayed?.excessTotalReturn ?? null,
+          tradabilityShadowPassed: candidate.tradabilityShadow?.passed,
+        })),
+      };
+    } catch {
+      latestBatchDetail = null;
+    }
+  }
+  return {
+    asOf: state.asOf,
+    roundCount: state.roundCount,
+    trialCount: state.trialCount,
+    ledgerAvailable: state.ledgerAvailable,
+    rounds: (state.rounds || []).slice(0, limit).map((round: AnyRecord) => ({
+      id: round.id,
+      createdAt: round.createdAt,
+      dataAsOf: round.dataAsOf,
+      params: round.params,
+      evaluated: round.evaluated,
+      gatePassed: round.gatePassed,
+      decision: round.decision,
+      leader: round.leader,
+    })),
+    methodNote: state.methodNote,
+    strictP2: {
+      batchCount: p2.count,
+      batches: (p2.batches || []).slice(0, limit),
+      holdoutConsumed: holdout.consumed,
+      holdoutReason: holdout.reason,
+      consumedByBatch: holdout.consumedByBatch,
+      nextActions: brief.actions || [],
+      dueWorkup: (brief.dueWorkup || []).slice(0, 8),
+      currentSnapshotBatchCount: brief.currentSnapshotBatchCount,
+      latestBatchDetail,
+      memory: {
+        count: memory.count,
+        rejectedCount: memory.rejectedCount,
+        doNotRepeat: (memory.doNotRepeat || []).slice(0, 8),
+      },
+      hypotheses: (hypotheses.hypotheses || []).slice(0, 8),
+      g0b: { g0bReady: g0b.g0bReady, missing: g0b.missing, items: g0b.items },
+      tradability: {
+        appliedToBacktest: tradability.appliedToBacktest,
+        partial: tradability.partial,
+        limitUpCandidates: tradability.limitUpCandidates,
+        limitDownCandidates: tradability.limitDownCandidates,
+        methodNote: tradability.methodNote,
+      },
+    },
+    hint: 'legacy auto 已看过留出，不能当作严格 G4 验收。P2 批次按 screen → freeze → reveal 流转；holdoutConsumed=true 时同快照不能再揭示留出。请把 strictP2.nextActions 作为给用户的下一步行动依据；hypotheses 是人工预注册的假设卡，不是证据；g0b 未补齐前最高只是 research_candidate。',
+  };
+}
+
 export async function executeAgentTool(name: string, argsJson: string): Promise<unknown> {
   let args: AnyRecord = {};
   if (argsJson && argsJson.trim()) {
@@ -447,6 +571,8 @@ export async function executeAgentTool(name: string, argsJson: string): Promise<
       return toolUniverseRanking(args);
     case 'search_symbols':
       return toolSearchSymbols(args);
+    case 'get_research_state':
+      return toolResearchState(args);
     default:
       throw new Error(`未知工具：${name}`);
   }

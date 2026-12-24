@@ -289,7 +289,7 @@ export function FactorRotationModal({ open, onClose }: FactorRotationModalProps)
             </button>
           </div>
           <div className="rotation-fixed-note">
-            固定样本池：最新交易日成交额前 300 只 A 股 · 未复权 · 未建模停牌/涨跌停 · 仅本地研究
+            历史 PIT：每日成交额前 N 只 A 股 · 后复权 · 仓库仅含当前上市标的，未建模停牌/涨跌停/ST · 仅本地研究
           </div>
         </section>
 
@@ -298,7 +298,7 @@ export function FactorRotationModal({ open, onClose }: FactorRotationModalProps)
             <div className="loader-ring" />
             <div>
               <strong>正在计算滚动 IC / ICIR 与错位轮动</strong>
-              <span>首次计算 16 个候选因子约需 10–20 秒；相同参数会被 worker 缓存。</span>
+            <span>耗时取决于因子数与窗口；首次会加载历史 PIT 面板，相同参数会被 worker 缓存。</span>
             </div>
           </div>
         )}

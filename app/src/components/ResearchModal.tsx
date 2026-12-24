@@ -10,6 +10,7 @@ import {
   Play,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   X,
   XCircle,
 } from 'lucide-react';
@@ -19,8 +20,11 @@ import type {
   FactorResearchParams,
   FactorResearchRound,
   FactorResearchState,
+  FactorRotationResult,
 } from '../types';
 import { fmtDecimalPct, fmtNumber, signClass } from '../lib/format';
+import { buildAutoDecision, eligibleRotationFactors, type AutoDecisionResult } from '../lib/autoDecision';
+import { StrictResearchPanel, type StrictResearchPayload } from './StrictResearchPanel';
 
 const DEFAULT_RESEARCH_FACTORS = [
   'KMID', 'KLEN', 'KUP', 'KLOW',
@@ -121,19 +125,22 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
+  const [autoDecision, setAutoDecision] = useState<AutoDecisionResult | null>(null);
+  const [autoDecisionRunning, setAutoDecisionRunning] = useState(false);
+  const [autoDecisionError, setAutoDecisionError] = useState<string | null>(null);
   const defaultsRef = useRef<FactorResearchParams>(FALLBACK_PARAMS);
   const seqRef = useRef(0);
   const autoRef = useRef(false);
 
-  const runRound = async (draft: ResearchForm) => {
+  const runRound = async (draft: ResearchForm): Promise<FactorResearchRound | null> => {
     const factors = parseFactorInput(draft.factors);
     if (factors.length === 0) {
       setError('至少输入一个候选因子 ID。');
-      return;
+      return null;
     }
     if (factors.length > 40) {
       setError('自动研究候选因子最多 40 个；可分批探索。');
-      return;
+      return null;
     }
     const base = defaultsRef.current;
     const numeric = [
@@ -143,7 +150,7 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
     ];
     if (numeric.some((value) => !Number.isFinite(value))) {
       setError('参数必须是有限数字。');
-      return;
+      return null;
     }
     const payload = {
       factors,
@@ -170,12 +177,12 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
     setNotice(null);
     try {
       const result = await window.tdxview.request<FactorResearchRound>('factor_research_round', payload);
-      if (seq !== seqRef.current) return;
+      if (seq !== seqRef.current) return null;
       setRound(result);
       setExpandedId(null);
       setShowAll(false);
       const nextState = await window.tdxview.request<FactorResearchState>('factor_research_state', { limit: 8 });
-      if (seq !== seqRef.current) return;
+      if (seq !== seqRef.current) return null;
       setState(nextState);
       setNotice(
         result.reused
@@ -184,10 +191,45 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
             ? `本轮 ${result.counts.gatePassed} 个候选通过验证闸门；仍需人工审阅，未自动晋级到轮动或策略池。`
             : '本轮没有候选通过验证闸门。详细失败原因已写入台账；不将就、不自动晋级。',
       );
+      return result;
     } catch (err) {
       if (seq === seqRef.current) setError(cleanError(err));
+      return null;
     } finally {
       if (seq === seqRef.current) setRunning(false);
+    }
+  };
+
+  const runAutoDecision = async (draft: ResearchForm) => {
+    if (autoDecisionRunning) return;
+    setAutoDecisionRunning(true);
+    setAutoDecisionError(null);
+    setAutoDecision(null);
+    try {
+      const roundResult = await runRound(draft);
+      if (!roundResult) return;
+      const rotationFactors = eligibleRotationFactors(roundResult);
+      let rotation: FactorRotationResult | null = null;
+      if (rotationFactors.length) {
+        rotation = await window.tdxview.request<FactorRotationResult>('factor_rotation', {
+          factors: rotationFactors,
+          horizon: roundResult.params.horizon,
+          topPct: roundResult.params.topPct,
+          costBps: roundResult.params.costBps,
+          universeSize: roundResult.params.universeSize,
+          rollingWindow: 40,
+          topKFactors: Math.min(3, rotationFactors.length),
+          signalLag: 2,
+          window: roundResult.params.window,
+        });
+      }
+      const decision = buildAutoDecision(roundResult, rotation);
+      setAutoDecision(decision);
+      setNotice(decision.headline);
+    } catch (err) {
+      setAutoDecisionError(cleanError(err));
+    } finally {
+      setAutoDecisionRunning(false);
     }
   };
 
@@ -201,6 +243,9 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
     setNotice(null);
     setExpandedId(null);
     setShowAll(false);
+    setAutoDecision(null);
+    setAutoDecisionError(null);
+    setAutoDecisionRunning(false);
     window.tdxview
       .request<FactorResearchState>('factor_research_state', { limit: 8 })
       .then((next) => {
@@ -245,6 +290,8 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
   const resetForm = () => {
     setForm(formFromParams(defaultsRef.current));
     setError(null);
+    setAutoDecision(null);
+    setAutoDecisionError(null);
     setNotice('已恢复默认研究参数；点击「运行研究轮次」执行。');
   };
 
@@ -274,6 +321,23 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
   const candidates = round?.candidates ?? [];
   const shownCandidates = showAll ? candidates : candidates.slice(0, 12);
   const viewingHistory = Boolean(state?.latest && round && state.latest.id !== round.id);
+  const strictPayload: StrictResearchPayload = {
+    factors: parseFactorInput(form.factors),
+    horizon: form.horizon,
+    window: form.window,
+    topPct: form.topPct,
+    costBps: form.costBps,
+    trainRatio: defaultsRef.current.trainRatio,
+    validationRatio: defaultsRef.current.validationRatio,
+    universeSize: defaultsRef.current.universeSize,
+    minTrainIc: defaultsRef.current.minTrainIc,
+    minTrainIcir: defaultsRef.current.minTrainIcir,
+    minValidationIc: form.minValidationIc,
+    minValidationIcir: form.minValidationIcir,
+    minHoldoutIc: form.minHoldoutIc,
+    minCoverage: defaultsRef.current.minCoverage,
+    maxCorrelation: form.maxCorrelation,
+  };
 
   return (
     <div className="factor-modal research-modal" role="dialog" aria-modal="true" aria-label="自动因子研究">
@@ -281,14 +345,14 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
         <div className="factor-header-title">
           <span className="factor-header-icon"><Microscope size={20} /></span>
           <div>
-            <div className="factor-header-kicker">自动筛选 · 组合搜索 · 样本外闸门 · 研究台账</div>
-            <h1>自动研究 <span>Factor Research Loop</span></h1>
+            <div className="factor-header-kicker">Legacy auto · 训练/验证/留出一次看完 · 不是严格留出验收</div>
+            <h1>自动研究（Legacy） <span>Auto Research Loop</span></h1>
           </div>
         </div>
         <div className="research-header-note">
           <span>方向只看训练窗</span>
           <span>验证窗过闸</span>
-          <span>留出窗最终验货</span>
+          <span>旧结果仅供对照</span>
         </div>
         <button className="iconbtn research-close" title="关闭自动研究（Esc）" aria-label="关闭自动研究" onClick={onClose}>
           <X size={19} />
@@ -301,7 +365,7 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
             <div className="research-side-head">
               <div>
                 <h3>研究参数</h3>
-                <p>无 LLM 的确定性引擎，约 20 秒一轮</p>
+            <p>无 LLM 的确定性引擎，耗时取决于窗口与机器负载</p>
               </div>
               <button type="button" className="research-reset" onClick={resetForm} title="恢复默认参数与候选因子">
                 <RotateCcw size={12} /> 默认
@@ -323,7 +387,7 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
             <div className="research-form-grid">
               <label className="research-field">
                 <span>持有周期</span>
-                <select value={form.horizon} onChange={(event) => updateForm({ horizon: Number(event.target.value) })} disabled={running}>
+            <select data-research-horizon="1" value={form.horizon} onChange={(event) => updateForm({ horizon: Number(event.target.value) })} disabled={running}>
                   {[1, 5, 10, 20, 40].map((value) => <option key={value} value={value}>{value} 个交易日</option>)}
                 </select>
               </label>
@@ -368,14 +432,24 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
             </div>
 
             <div className="research-fixed-note">
-              固定：训练 {Math.round(defaultsRef.current.trainRatio * 100)}% → purge 后验证 {Math.round(defaultsRef.current.validationRatio * 100)}% → 其余留出；{defaultsRef.current.universeSize} 只固定样本池。
+              历史 PIT 每日成交额前 {defaultsRef.current.universeSize} 只 · 后复权 · 仓库仅含当前上市标的；训练 {Math.round(defaultsRef.current.trainRatio * 100)}% → purge 后验证 {Math.round(defaultsRef.current.validationRatio * 100)}% → 其余留出；仍缺退市/交易约束/行业市值控制。
             </div>
 
-            <button type="submit" className="btn btn-primary btn-small research-run" disabled={running}>
+            <button
+              type="button"
+              className="btn btn-primary btn-small auto-decision-run"
+              data-auto-decision-run="1"
+              disabled={running || autoDecisionRunning}
+              onClick={() => void runAutoDecision(form)}
+            >
+              <Sparkles size={13} /> {autoDecisionRunning ? '正在研究并轮动…' : '一键自动决策'}
+            </button>
+            <button type="submit" className="btn btn-primary btn-small research-run" disabled={running || autoDecisionRunning}>
               <Play size={13} /> {running ? '正在筛选、验证、组合…' : '运行研究轮次'}
             </button>
             <div className="research-side-note">
-              同一快照 + 同一参数会复用已有轮次；换参数或等新数据才会产生新 trial。自动研究不会自动晋级。
+              一键自动决策 = 运行本轮研究 → 取通过闸门的正向成员 → 自动跑错位轮动 → 给出「用/空仓/不启用」结论；不会下单。
+              这是 legacy auto 入口：一次调用已看过留出，只能作自动闸门；严格留出请用顶部 P2 批次。
             </div>
           </form>
 
@@ -413,12 +487,59 @@ export function ResearchModal({ open, onClose }: ResearchModalProps) {
         </aside>
 
         <main className="research-main">
-          {(error || loading || running) && (
-            <div className={`research-banner ${error ? 'error' : running ? 'running' : 'loading'}`}>
-              {error ? <CircleAlert size={14} /> : running ? <Clock3 size={14} /> : <Info size={14} />}
+          {autoDecisionError && (
+            <div className="auto-decision-error" role="alert">
+              <CircleAlert size={14} />
+              <span>自动决策中断：{autoDecisionError}</span>
+            </div>
+          )}
+
+          {autoDecision && (
+            <section className={`auto-decision action-${autoDecision.action}`} data-auto-decision={autoDecision.action}>
+              <div className="auto-decision-head">
+                <span className="auto-decision-kicker"><Sparkles size={12} /> 一键自动决策</span>
+                <strong>{autoDecision.headline}</strong>
+              </div>
+              <p className="auto-decision-detail">{autoDecision.detail}</p>
+              <div className="auto-decision-chain">
+                <span>挖因子：{autoDecision.research.evaluated} 个候选 → {autoDecision.research.gatePassed} 个通过自动闸门</span>
+                <span>送轮动：{autoDecision.rotationCandidates.length ? autoDecision.rotationCandidates.join(' / ') : '无正向可用成员'}</span>
+                {autoDecision.rotation && (
+                  <span>
+                    最新调仓：{autoDecision.rotation.periodDate}（cutoff {autoDecision.rotation.cutoffDate}）· 选中 {autoDecision.rotation.selectedFactors.length} 个 ·
+                    历史超额 {fmtDecimalPct(autoDecision.rotation.excessTotalReturn)} · 最大回撤 {fmtDecimalPct(autoDecision.rotation.maxDrawdown)}
+                  </span>
+                )}
+              </div>
+              {autoDecision.rotation && autoDecision.rotation.selectedFactors.length > 0 && (
+                <div className="auto-decision-factors">
+                  {autoDecision.rotation.selectedFactors.map((item) => (
+                    <span key={item.factor}><b>{item.factor}</b> · ICIR {fmtNumber(item.rollingIcir, 2)}</span>
+                  ))}
+                </div>
+              )}
+              <div className="auto-decision-next"><b>下一次怎么重算：</b>{autoDecision.nextCheck}</div>
+              <small className="auto-decision-limits">{autoDecision.limits}</small>
+            </section>
+          )}
+          <StrictResearchPanel
+            open={open}
+            payload={strictPayload}
+            onApplyHypothesis={(hypothesis) => {
+              const patch: Partial<ResearchForm> = {};
+              if (hypothesis.factorIds?.length) patch.factors = hypothesis.factorIds.join(', ');
+              if (hypothesis.horizon) patch.horizon = hypothesis.horizon;
+              if (Object.keys(patch).length) updateForm(patch);
+            }}
+          />
+          {(error || loading || running || autoDecisionRunning) && (
+            <div className={`research-banner ${error ? 'error' : (running || autoDecisionRunning) ? 'running' : 'loading'}`}>
+              {error ? <CircleAlert size={14} /> : (running || autoDecisionRunning) ? <Clock3 size={14} /> : <Info size={14} />}
               <span>
                 {error || (running
-                  ? '正在自动筛选、验证、搜索组合；首轮约 20 秒，结果会写入研究台账。'
+              ? '正在自动筛选、验证、搜索组合；首轮可能需数分钟，结果会写入研究台账。'
+                  : autoDecisionRunning
+                    ? '正在把通过闸门的正向因子送入错位轮动并生成自动决策…'
                   : '正在读取研究台账…')}
               </span>
             </div>

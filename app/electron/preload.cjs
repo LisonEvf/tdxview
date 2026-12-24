@@ -34,6 +34,16 @@ const api = {
       return ipcRenderer.invoke('notify:show', payload || {});
     },
   },
+  snapshotWatch: {
+    get: () => ipcRenderer.invoke('snapshot-watch:get'),
+    set: (enabled) => ipcRenderer.invoke('snapshot-watch:set', Boolean(enabled)),
+    setDue: (enabled) => ipcRenderer.invoke('snapshot-watch:set-due', Boolean(enabled)),
+    onOpenResearch(callback) {
+      const listener = () => callback();
+      ipcRenderer.on('snapshot-watch:open-research', listener);
+      return () => ipcRenderer.removeListener('snapshot-watch:open-research', listener);
+    },
+  },
   llm: {
     getConfig: () => ipcRenderer.invoke('llm:get-config'),
     addProvider: (payload) => ipcRenderer.invoke('llm:add-provider', payload || {}),

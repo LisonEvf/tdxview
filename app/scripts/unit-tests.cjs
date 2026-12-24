@@ -35,6 +35,10 @@ const indicators = loadTs('src/lib/indicators.ts');
 const alerts = loadTs('src/lib/alerts.ts');
 const drawings = loadTs('src/lib/drawings.ts');
 const navigation = loadTs('src/lib/navigation.ts');
+const agentTeam = loadTs('src/lib/agentTeam.ts');
+const agentTools = loadTs('src/lib/agentTools.ts');
+const autoDecision = loadTs('src/lib/autoDecision.ts');
+const ingest = loadTs('src/lib/ingest.ts');
 
 let passed = 0;
 function test(name, fn) {
@@ -304,6 +308,143 @@ test('navigation surfaces consume one shared registry and keep duplicates remove
   assert.ok(!read('components/ChartToolbar.tsx').includes('tb-factor-shortcut'), 'no toolbar factor shortcut duplicate');
   assert.ok(!read('components/BottomDock.tsx').includes('overview-open-btn'), 'no generic factor-lab CTA duplicate');
   assert.ok(!read('components/RightSidebar.tsx').includes('rs-link'), 'no generic factor-lab header-link duplicate');
+});
+
+// ---------------------------------------------------------- LLM agent team
+test('research team has four distinct roles with lead, scout, validator and red team', () => {
+  assert.deepStrictEqual(agentTeam.TEAM_ROLES.map((role) => role.id), ['lead', 'scout', 'validator', 'redteam']);
+  assert.strictEqual(new Set(agentTeam.TEAM_ROLES.map((role) => role.label)).size, 4);
+  assert.strictEqual(agentTeam.roleLabel('redteam'), '反方审稿人');
+});
+
+test('team plan parser accepts fenced JSON and fills missing assignments', () => {
+  const plan = agentTeam.parseTeamPlan('```json\n{"route":"team","objective":"找出动量候选","summary":"先找再验","assignments":[{"role":"scout","task":"查动量"}]}\n```');
+  assert.strictEqual(plan.route, 'team');
+  assert.strictEqual(plan.objective, '找出动量候选');
+  assert.strictEqual(plan.assignments.length, 3);
+  assert.strictEqual(plan.assignments[0].task, '查动量');
+  assert.ok(plan.assignments[1].task.includes('IC/ICIR'));
+  assert.ok(plan.assignments[2].task.includes('红队') || plan.assignments[2].task.includes('检查'));
+});
+
+test('team plan parser defaults to full team when JSON is malformed and keeps quick mode empty', () => {
+  const fallback = agentTeam.parseTeamPlan('not json at all');
+  assert.strictEqual(fallback.route, 'team');
+  assert.strictEqual(fallback.assignments.length, 3);
+  const quick = agentTeam.parseTeamPlan('{"route":"quick","summary":"概念解释"}');
+  assert.strictEqual(quick.route, 'quick');
+  assert.deepStrictEqual(quick.assignments, []);
+  assert.deepStrictEqual(agentTeam.extractJsonObject('prefix {"a":1} suffix'), { a: 1 });
+});
+
+test('agent tool registry exposes read-only research state and custom-factor search metadata', () => {
+  assert.strictEqual(agentTools.AGENT_TOOLS.length, 9);
+  const state = agentTools.AGENT_TOOLS.find((tool) => tool.function.name === 'get_research_state');
+  assert.ok(state);
+  assert.ok(state.function.description.includes('只读'));
+  const search = agentTools.AGENT_TOOLS.find((tool) => tool.function.name === 'search_factors');
+  assert.ok(search.function.description.includes('OF_...@version'));
+  assert.ok(agentTeam.summarizeToolResult('get_research_state', {
+    roundCount: 2, trialCount: 44, rounds: [{ gatePassed: 1, evaluated: 10 }],
+  }).includes('2 轮'));
+});
+
+test('agent system prompts describe strict P2 holdout flow and G0b tradability limits', () => {
+  const source = fs.readFileSync(path.join(appDir, 'src', 'lib', 'agentTeam.ts'), 'utf8');
+  assert.ok(!source.includes('P2 严格留出锁定尚未实现'), 'stale unimplemented P2 claim must stay removed');
+  for (const phrase of ['严格研究 P2 已实现', 'screen 只用训练 + 验证', 'HOLDOUT_CONSUMED', 'latestBatchDetail', 'G0b 未 ready', '最高也只是 research_candidate']) {
+    assert.ok(source.includes(phrase), `agent prompt should mention ${phrase}`);
+  }
+  assert.ok(source.includes('currentSnapshotBatchCount') || source.includes('strictP2.nextActions') || source.includes('strictP2'), 'agent prompts should reference strictP2 state');
+});
+
+test('one-trigger auto decision separates mining, direction eligibility and factor use', () => {
+  const round = {
+    counts: { evaluated: 12, gatePassed: 2 },
+    candidates: [
+      { id: 'single:ROC20:+1', name: 'ROC20', gate: { passed: true }, members: [{ factor: 'ROC20', direction: 1 }] },
+      { id: 'single:KLEN:-1', name: 'KLEN', gate: { passed: true }, members: [{ factor: 'KLEN', direction: -1 }] },
+      { id: 'single:VMA20:+1', name: 'VMA20', gate: { passed: false }, members: [{ factor: 'VMA20', direction: 1 }] },
+    ],
+  };
+  assert.deepStrictEqual(autoDecision.eligibleRotationFactors(round), ['ROC20']);
+  const rotation = {
+    params: { rebalanceCount: 24, activeRebalanceCount: 20 },
+    metrics: { totalReturn: 0.12, excessTotalReturn: 0.05, maxDrawdown: -0.08, sharpe: 1.2 },
+    periods: [{ date: '2026-12-04', cutoffDate: '2026-12-02', selectedFactors: [{ factor: 'ROC20', rollingIcir: 0.31 }] }],
+  };
+  const use = autoDecision.buildAutoDecision(round, rotation);
+  assert.strictEqual(use.action, 'use');
+  assert.strictEqual(use.rotation.periodDate, '2026-12-04');
+  assert.deepStrictEqual(use.rotation.selectedFactors.map((x) => x.factor), ['ROC20']);
+  assert.ok(use.headline.includes('使用 1 个因子'));
+  assert.ok(use.limits.includes('不是严格 G4'));
+
+  const cashRotation = { ...rotation, periods: [{ date: '2026-12-04', cutoffDate: '2026-12-02', selectedFactors: [] }] };
+  assert.strictEqual(autoDecision.buildAutoDecision(round, cashRotation).action, 'cash');
+  const negativeOnly = { ...round, candidates: [round.candidates[1]] };
+  assert.strictEqual(autoDecision.buildAutoDecision(negativeOnly, null).action, 'blocked');
+  assert.strictEqual(autoDecision.buildAutoDecision({ counts: { evaluated: 4, gatePassed: 0 }, candidates: [] }, null).action, 'observe');
+});
+
+test('ingest status helpers describe running progress and terminal runs', () => {
+  const running = {
+    enabled: true,
+    running: true,
+    phase: 'daily',
+    progress: { done: 120, total: 5583 },
+    targetDate: '2026-12-24',
+  };
+  assert.strictEqual(ingest.ingestProgressText(running), '写入日线… 120/5583');
+  assert.strictEqual(ingest.ingestPhaseLabel('minutes'), '写入分钟线…');
+  assert.strictEqual(ingest.ingestIsRunning(running), true);
+  assert.strictEqual(ingest.ingestIsRunning({ ...running, running: false }), false);
+  const done = {
+    ...running,
+    running: false,
+    phase: 'done',
+    message: '已落库 2026-12-24',
+    lastRun: {
+      status: 'done',
+      origin: 'auto',
+      targetDate: '2026-12-24',
+      finishedAt: '2026-12-24T16:05:00',
+      counts: { daily: 5583, minuteRows: 1300000, quotes: 5587 },
+    },
+  };
+  assert.strictEqual(ingest.ingestProgressText(done), '已落库 2026-12-24');
+  assert.ok(ingest.summarizeIngestRun(done.lastRun).includes('2026-12-24 已落库：日线 5583'));
+  assert.ok(ingest.summarizeIngestRun({ status: 'error', error: 'boom' }).includes('boom'));
+  assert.strictEqual(ingest.ingestProgressText(null), '读取落库状态…');
+});
+
+test('backfill status helpers describe range progress and terminal runs', () => {
+  const running = {
+    running: true,
+    phase: 'minute',
+    progress: { done: 500, total: 2000, unit: 'symbol-date', currentDate: '2026-12-23' },
+    job: { start: '2026-12-21', end: '2026-12-24', datasets: ['daily', 'minute'] },
+  };
+  assert.strictEqual(ingest.backfillProgressText(running), '回补分钟线… 500/2000 · 2026-12-23');
+  assert.strictEqual(ingest.backfillPhaseLabel('cancelled'), '已停止');
+  const done = {
+    ...running,
+    running: false,
+    phase: 'done',
+    message: '回补完成',
+    lastRun: {
+      status: 'done',
+      start: '2026-12-21',
+      end: '2026-12-24',
+      datasets: ['daily'],
+      finishedAt: '2026-12-24T17:10:00',
+      counts: { dailyRows: 12, minuteRows: 0 },
+    },
+  };
+  assert.strictEqual(ingest.backfillProgressText(done), '回补完成');
+  assert.ok(ingest.summarizeBackfillRun(done.lastRun).includes('日线 12 行'));
+  assert.ok(ingest.summarizeBackfillRun({ ...done.lastRun, status: 'error', error: 'boom' }).includes('boom'));
+  assert.strictEqual(ingest.backfillProgressText(null), '读取回补状态…');
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ' (with failures)' : ''}`);

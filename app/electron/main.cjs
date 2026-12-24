@@ -27,6 +27,7 @@ const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 const readline = require('readline');
+const { startSnapshotWatcher } = require('./snapshot-watcher.cjs');
 
 const APP_ROOT = path.resolve(__dirname, '..');
 const ALLOWED_METHODS = new Set([
@@ -38,6 +39,8 @@ const ALLOWED_METHODS = new Set([
   'quotes',
   'ohlcv',
   'factor_catalog',
+  'custom_factor_list',
+  'custom_factor_register',
   'factor_series',
   'factor_snapshot',
   'factor_detail',
@@ -47,10 +50,30 @@ const ALLOWED_METHODS = new Set([
   'factor_research_state',
   'factor_research_round',
   'factor_research_round_detail',
+  'factor_research_p2_screen',
+  'factor_research_p2_freeze',
+  'factor_research_p2_reveal',
+  'factor_research_p2_detail',
+  'factor_research_p2_list',
+  'factor_research_p2_holdout_status',
+  'factor_research_p2_brief',
+  'factor_research_p2_memory',
+  'factor_research_hypothesis_register',
+  'factor_research_hypothesis_list',
+  'factor_research_hypothesis_retire',
+  'factor_research_hypothesis_review',
+  'factor_research_g0b_audit',
+  'factor_research_tradability_diagnostics',
   'live_status',
   'live_quote',
   'live_quotes',
   'live_ohlcv',
+  'ingest_status',
+  'ingest_configure',
+  'ingest_run',
+  'backfill_status',
+  'backfill_start',
+  'backfill_cancel',
 ]);
 
 let mainWindow = null;
@@ -58,6 +81,62 @@ let worker = null;
 let warehouseRoot = null;
 let appInfo = null;
 let smokeMode = false;
+let snapshotWatcher = null;
+
+function snapshotWatchPath() {
+  return path.join(app.getPath('userData'), 'snapshot-watch.json');
+}
+
+function readSnapshotWatchState() {
+  try {
+    return JSON.parse(fs.readFileSync(snapshotWatchPath(), 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeSnapshotWatchState(state) {
+  try {
+    fs.mkdirSync(path.dirname(snapshotWatchPath()), { recursive: true });
+    fs.writeFileSync(snapshotWatchPath(), JSON.stringify(state), 'utf8');
+  } catch (_) {
+    /* watcher state is optional */
+  }
+}
+
+function applySnapshotWatcher() {
+  const available = !smokeMode && process.env.TDXVIEW_SNAPSHOT_WATCH !== '0';
+  const state = readSnapshotWatchState() || {};
+  const desired = available && state.enabled !== false;
+  const dueEnabled = state.dueEnabled !== false;
+  if (desired && !snapshotWatcher) {
+    snapshotWatcher = startSnapshotWatcher({
+      request: (method, params) => worker.request(method, params),
+      notify: ({ title, body }) => {
+        if (!Notification.isSupported()) return;
+        const notification = new Notification({ title, body });
+        notification.on('click', () => {
+          if (!mainWindow) return;
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+          if (!mainWindow.isDestroyed()) mainWindow.webContents.send('snapshot-watch:open-research');
+        });
+        notification.show();
+      },
+      readState: readSnapshotWatchState,
+      writeState: writeSnapshotWatchState,
+      intervalMs: Number(process.env.TDXVIEW_SNAPSHOT_POLL_MS) || 5 * 60 * 1000,
+      initialDelayMs: 15000,
+      dueEnabled,
+      logger: (message) => console.warn('[snapshot-watcher]', message),
+    });
+  } else if (!desired && snapshotWatcher) {
+    snapshotWatcher.stop();
+    snapshotWatcher = null;
+  }
+  return { available, enabled: Boolean(snapshotWatcher), dueEnabled };
+}
 
 const LLM_STORE_VERSION = 2;
 const LLM_PROTOCOL = 'openai-completions';
@@ -645,8 +724,12 @@ function firstExisting(paths) {
 }
 
 function resolveWarehouse() {
+  // An explicit override is honoured even before the directory exists: an
+  // empty warehouse is a supported boot state and the worker creates it so
+  // post-close landing can start there.
+  const override = String(process.env.TDXVIEW_WAREHOUSE_ROOT || '').trim();
+  if (override) return path.resolve(override);
   const candidates = [
-    process.env.TDXVIEW_WAREHOUSE_ROOT,
     app.isPackaged
       ? path.join(process.resourcesPath, 'data', 'warehouse', '2026_12_parquet')
       : path.join(APP_ROOT, '..', 'data', 'warehouse', '2026_12_parquet'),
@@ -824,9 +907,9 @@ class LocalWorker {
           this.pending.delete(id);
           reject(new Error(`本地查询超时: ${method}`));
         }
-      }, method === 'factor_research_round'
-        ? 300000
-        : (method === 'factor_detail' || method === 'backtest' || method === 'factor_rotation' ? 180000
+      }, method === 'factor_research_round' || method.startsWith('factor_research_p2_')
+        ? 600000
+        : (method === 'factor_detail' || method === 'backtest' || method === 'factor_rotation' ? 600000
           : method.startsWith('live_') ? 90000 : 60000));
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -1037,6 +1120,28 @@ function registerIpc() {
     }
   });
 
+  ipcMain.handle('snapshot-watch:get', () => ({
+    available: !smokeMode && process.env.TDXVIEW_SNAPSHOT_WATCH !== '0',
+    enabled: Boolean(snapshotWatcher),
+    dueEnabled: (readSnapshotWatchState() || {}).dueEnabled !== false,
+  }));
+
+  ipcMain.handle('snapshot-watch:set', (_event, enabled) => {
+    const state = readSnapshotWatchState() || {};
+    writeSnapshotWatchState({ ...state, enabled: Boolean(enabled) });
+    return applySnapshotWatcher();
+  });
+
+  ipcMain.handle('snapshot-watch:set-due', (_event, enabled) => {
+    const state = readSnapshotWatchState() || {};
+    writeSnapshotWatchState({ ...state, dueEnabled: Boolean(enabled) });
+    if (snapshotWatcher) {
+      snapshotWatcher.stop();
+      snapshotWatcher = null;
+    }
+    return applySnapshotWatcher();
+  });
+
   ipcMain.handle('shell:open-data-folder', async () => {
     if (!warehouseRoot) return { ok: false, error: '行情仓库未找到' };
     const error = await shell.openPath(warehouseRoot);
@@ -1079,6 +1184,7 @@ if (!singleInstance) {
     session.defaultSession.setPermissionCheckHandler(() => false);
     registerIpc();
     createWindow();
+    applySnapshotWatcher();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -1087,6 +1193,7 @@ if (!singleInstance) {
 
   app.on('before-quit', () => {
     try {
+      if (snapshotWatcher) snapshotWatcher.stop();
       if (worker) worker.stop();
     } catch (_) {
       /* ignore */

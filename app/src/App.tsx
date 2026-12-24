@@ -3,6 +3,7 @@ import { Database, FlaskConical, RefreshCw, ShieldCheck } from 'lucide-react';
 import type {
   AdjustType,
   AppInfo,
+  BackfillStatus,
   Bar,
   BottomTab,
   ChartLayout,
@@ -15,6 +16,7 @@ import type {
   FactorCatalog,
   FactorSnapshot,
   Health,
+  IngestStatus,
   Interval,
   LeftPanel,
   OhlcvResponse,
@@ -36,6 +38,7 @@ import { FactorRotationModal } from './components/FactorRotationModal';
 import { ResearchModal } from './components/ResearchModal';
 import { AgentModal } from './components/AgentModal';
 import { SettingsModal } from './components/SettingsModal';
+import { EmptyHistory } from './components/EmptyHistory';
 import { AlertModal } from './components/AlertModal';
 import {
   cloneIndicatorState,
@@ -221,6 +224,9 @@ export default function App() {
   const [bootDone, setBootDone] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
   const [bootKey, setBootKey] = useState(0);
+  const [ingest, setIngest] = useState<IngestStatus | null>(null);
+  const [ingestStarting, setIngestStarting] = useState(false);
+  const [settingsFocus, setSettingsFocus] = useState<'backfill' | 'ingest' | null>(null);
 
   const [selectedSymbol, setSelectedSymbol] = useState<string>(() => {
     const saved = loadStored<string>('tdxview.symbol.v1', 'CN.SH.600519');
@@ -321,6 +327,7 @@ export default function App() {
   const settingsOpen = activeModal === 'settings';
 
   const ready = bootDone && !bootError && health != null;
+  const hasHistory = Boolean(ready && health?.hasHistory && health.dailyBars > 0);
   const favoritesKey = favorites.join('|');
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
   const liveSelected = liveMode ? liveQuotes[selectedSymbol] : undefined;
@@ -345,6 +352,11 @@ export default function App() {
       kind === 'error' ? 5200 : 3400,
     );
   }, []);
+
+  useEffect(() => window.tdxview.snapshotWatch.onOpenResearch(() => {
+    setSearchOpen(false);
+    setActiveModal('research');
+  }), []);
 
   // ---- boot ---------------------------------------------------------------
   useEffect(() => {
@@ -378,6 +390,75 @@ export default function App() {
     };
   }, [bootKey]);
 
+  // ---- runtime ingest status ----------------------------------------------
+  // The worker polls TDX after the close only when the user opted in.  The
+  // renderer asks for its status cheaply so the empty state / settings page
+  // can show progress, and reloads health once a new run finishes.
+  useEffect(() => {
+    let alive = true;
+    let timer: number | undefined;
+    // A very fast backfill can finish before the first poll observes a
+    // "running" state.  Therefore any new terminal finishedAt (including the
+    // first one seen after mount) triggers one health reload; otherwise a
+    // quick run would never move the empty state to the workspace.
+    let lastReloadedIngest: string | null = null;
+    let lastReloadedBackfill: string | null = null;
+    const load = () => {
+      Promise.all([
+        window.tdxview.request<IngestStatus>('ingest_status'),
+        window.tdxview.request<BackfillStatus>('backfill_status'),
+      ])
+        .then(([status, backfill]) => {
+          if (!alive) return;
+          setIngest(status);
+          const finished = status.lastRun?.finishedAt || null;
+          if (finished && finished !== lastReloadedIngest) {
+            lastReloadedIngest = finished;
+            // A new run completed: re-read health (asOf / hasHistory).
+            setBootKey((key) => key + 1);
+          }
+          const backfillFinished = backfill.lastRun?.finishedAt || null;
+          if (backfillFinished && backfillFinished !== lastReloadedBackfill) {
+            lastReloadedBackfill = backfillFinished;
+            setBootKey((key) => key + 1);
+          }
+          timer = window.setTimeout(load, status.running || backfill.running ? 1000 : 4000);
+        })
+        .catch(() => {
+          if (!alive) return;
+          timer = window.setTimeout(load, 8000);
+        });
+    };
+    load();
+    return () => {
+      alive = false;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, []);
+
+  const runIngest = useCallback(async () => {
+    if (ingestStarting) return;
+    setIngestStarting(true);
+    try {
+      const status = await window.tdxview.request<IngestStatus>('ingest_run', {});
+      setIngest(status);
+    } catch (err) {
+      notify(`无法开始落库：${messageFromError(err)}`, 'error');
+    } finally {
+      setIngestStarting(false);
+    }
+  }, [ingestStarting, notify]);
+
+  const recheckHealth = useCallback(() => {
+    window.tdxview
+      .request<Health>('health')
+      .then((value) => {
+        setHealth(value);
+        setBootKey((key) => key + 1);
+      })
+      .catch((err) => notify(`重新检查失败：${messageFromError(err)}`, 'error'));
+  }, [notify]);
+
   // ---- local persistence ---------------------------------------------------
   useEffect(() => saveStored('tdxview.symbol.v1', selectedSymbol), [selectedSymbol]);
   useEffect(() => saveStored('tdxview.interval.v1', interval), [interval]);
@@ -407,7 +488,7 @@ export default function App() {
 
   // ---- selected quote ------------------------------------------------------
   useEffect(() => {
-    if (!ready) return undefined;
+    if (!ready || !hasHistory) return undefined;
     let cancelled = false;
     setQuoteLoading(true);
     setQuote(null);
@@ -427,11 +508,11 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedSymbol, quoteReloadKey, ready, notify]);
+  }, [selectedSymbol, quoteReloadKey, ready, hasHistory, notify]);
 
   // ---- watchlist / rankings ------------------------------------------------
   useEffect(() => {
-    if (!ready) return undefined;
+    if (!ready || !hasHistory) return undefined;
     let cancelled = false;
     setWatchLoading(true);
     setWatchError(null);
@@ -465,13 +546,13 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [leftPanel, favoritesKey, watchReloadKey, ready, favorites]);
+  }, [leftPanel, favoritesKey, watchReloadKey, ready, hasHistory, favorites]);
 
   // ---- opt-in live upstream (latest quote + watchlist only) ---------------
   // The live channel never feeds factor labels, ranking or research.  It is
   // a point-in-time overlay, and failures fall back to the local snapshot.
   useEffect(() => {
-    if (!ready || !liveMode) return undefined;
+    if (!ready || !hasHistory || !liveMode) return undefined;
     let cancelled = false;
     let inFlight = false;
     const load = async () => {
@@ -535,7 +616,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [ready, liveMode, selectedSymbol, leftPanel, favoritesKey]);
+  }, [ready, hasHistory, liveMode, selectedSymbol, leftPanel, favoritesKey]);
 
   // ---- price / indicator alerts --------------------------------------------
   // Edge-triggered: a rule fires only when its condition flips from not-met to
@@ -543,7 +624,7 @@ export default function App() {
   // indicator rules always use the local OHLCV snapshot with the current
   // adjustment setting.  Everything stays inside this window: no server.
   useEffect(() => {
-    if (!ready) return undefined;
+    if (!ready || !hasHistory) return undefined;
     if (!alerts.some((rule) => rule.enabled)) return undefined;
     let cancelled = false;
     let inFlight = false;
@@ -639,11 +720,11 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [ready, alerts, liveMode, adjust, notify]);
+  }, [ready, hasHistory, alerts, liveMode, adjust, notify]);
 
   // ---- factor snapshot for the selected symbol ----------------------------
   useEffect(() => {
-    if (!ready) return undefined;
+    if (!ready || !hasHistory) return undefined;
     let cancelled = false;
     setSnapshotLoading(true);
     setSnapshotError(null);
@@ -663,11 +744,11 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedSymbol, snapshotReloadKey, ready]);
+  }, [selectedSymbol, snapshotReloadKey, ready, hasHistory]);
 
   // ---- Qlib expression layers for the current symbol + interval -----------
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !hasHistory) return;
     const validIds = new Set(expressionLayers.map((layer) => layer.id));
     // Invalidate and clean removed layers; their late responses are ignored.
     for (const id of Object.keys(expressionTokens.current)) {
@@ -720,7 +801,7 @@ export default function App() {
           }));
         });
     }
-  }, [ready, selectedSymbol, interval, expressionLayers, adjust]);
+  }, [ready, hasHistory, selectedSymbol, interval, expressionLayers, adjust]);
 
   // ---- keyboard shortcuts --------------------------------------------------
   useEffect(() => {
@@ -909,6 +990,53 @@ export default function App() {
     return <BootScreen failed={bootDone && !!bootError} error={bootError} onRetry={() => setBootKey((k) => k + 1)} />;
   }
 
+  if (!hasHistory) {
+    return (
+      <div className="app-shell app-shell-empty">
+        <EmptyHistory
+          health={health!}
+          ingest={ingest}
+          busy={ingestStarting}
+          onRun={() => void runIngest()}
+          onRefresh={recheckHealth}
+          onOpenSettings={() => {
+            setSettingsFocus(null);
+            setActiveModal('settings');
+          }}
+          onOpenBackfill={() => {
+            setSettingsFocus('backfill');
+            setActiveModal('settings');
+          }}
+        />
+        <SettingsModal
+          open={settingsOpen}
+          onClose={() => {
+            setSettingsFocus(null);
+            setActiveModal(null);
+          }}
+          health={health}
+          appInfo={appInfo}
+          onOpenData={handleOpenData}
+          favorites={favorites}
+          focusSection={settingsFocus}
+        />
+        <div className="toast-stack" aria-live="polite">
+          {toasts.map((toast) => (
+            <button
+              key={toast.id}
+              className={`toast toast-${toast.kind}`}
+              onClick={() => setToasts((prev) => prev.filter((t) => t.id !== toast.id))}
+              title="点击关闭"
+            >
+              <span className="toast-dot" />
+              <span>{toast.message}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <TopBar
@@ -928,6 +1056,7 @@ export default function App() {
         onOpenAlerts={() => setAlertsOpen(true)}
         onOpenSettings={() => {
           setSearchOpen(false);
+          setSettingsFocus(null);
           setActiveModal('settings');
         }}
         onMinimize={() => void window.tdxview.windowControls.minimize()}
@@ -1079,10 +1208,15 @@ export default function App() {
 
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setActiveModal(null)}
+        onClose={() => {
+          setSettingsFocus(null);
+          setActiveModal(null);
+        }}
         health={health}
         appInfo={appInfo}
         onOpenData={handleOpenData}
+        favorites={favorites}
+        focusSection={settingsFocus}
       />
 
       <div className="toast-stack" aria-live="polite">

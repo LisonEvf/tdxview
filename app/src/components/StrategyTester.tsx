@@ -215,7 +215,7 @@ export function StrategyTester({ catalog, onOpenFactor }: StrategyTesterProps) {
       {result && (
         <div className="strategy-footnote" title={result.method.warning}>
           <Info size={11} />
-          固定最新成交额前 300 只样本 · 未复权 · 不含涨跌停/停牌约束 · 含幸存者偏差，仅供本地研究
+          历史 PIT 每日成交额前 300 只 · 后复权 · 不含涨跌停/停牌约束 · 退市缺失，仅供本地研究
           <span className="strategy-footnote-right">
             胜率 {result.metrics.winRate == null ? '—' : `${(result.metrics.winRate * 100).toFixed(1)}%`} · 跑赢基准{' '}
             {result.metrics.beatBenchmarkRate == null ? '—' : `${(result.metrics.beatBenchmarkRate * 100).toFixed(1)}%`}

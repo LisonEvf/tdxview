@@ -8,40 +8,24 @@ import {
   Settings2,
   Sparkles,
   Trash2,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
 import type { LlmApiMessage, LlmConfig } from '../types';
-import { AGENT_TOOLS, executeAgentTool } from '../lib/agentTools';
+import { AGENT_TOOLS } from '../lib/agentTools';
+import { roleLabel, runAgentTeam, TEAM_ROLES, type AgentTrace, type TeamStep } from '../lib/agentTeam';
 import { LlmSettingsModal } from './LlmSettingsModal';
 
-const SYSTEM_PROMPT = `你是 TDXView 的「AI 因子研究员」，通过只读工具帮助用户做 Qlib Alpha158 因子研究、挖掘、比较、使用选择与错位回测。
-
-工作规则：
-1. 所有数字和事实必须来自本轮工具结果。工具结果没有的数字不要编造；不足时明确说需要再查。
-2. 问概念解释时可以直答；问“当前哪些因子好 / IC-IR 如何变化 / 怎么选因子 / 做什么回测”时，必须调用工具取证。先可用 search_factors 查候选，再用 get_factor_detail 或 run_factor_rotation 验证。
-3. 讨论 IC/IR 随时间变化或“错位回测”时，优先调用 run_factor_rotation；说明滚动窗口、调仓周期、topK、signalLag、成本与样本区间。不要只看最近一个点 IC 就下结论。
-4. 给出因子使用或选股建议前，用 run_factor_rotation 或 run_factor_backtest 取得指标，并同时报告历史区间、参数和风险。若只是提出假说，要明确标注“待验证”。
-5. 用户提到股票名称时先用 search_symbols 解析出 CN.SH / CN.SZ / CN.BJ symbol，再用 get_symbol_factor_snapshot 或 get_factor_series。
-6. 区分“历史统计事实”与“推测/假设”。不要承诺收益或可预测未来。
-7. 最终答复用中文，简洁但结构化：结论 / 关键证据 / 风险与局限 / 下一步验证建议。给出可复现的因子 ID 和参数；不要粘贴大段工具原始 JSON。
-
-数据与边界：
-- 本地仓库是截至 2026-12-18 的静态历史快照，不是实时行情；分钟级指标截至 14:59。
-- 固定样本池是最新交易日成交额前 300 只 A 股（幸存者偏差）；未复权，未建模停牌、涨跌停、ST、滑点等交易约束。
-- IC 是日度 Spearman RankIC；ICIR = IC 均值 / IC 标准差（未年化）。run_factor_rotation 的 signalLag 至少 2，因为标签 close[t+2]/close[t+1]-1 要到 t+2 才可知。
-- 工具全部只读本地 worker；没有交易、文件、浏览器或任意 HTTP 工具。`;
-const SYSTEM_MESSAGE: LlmApiMessage = { role: 'system', content: SYSTEM_PROMPT };
-
 const EXAMPLE_PROMPTS = [
-  '先帮我筛一遍：最近 120 日哪些 Alpha158 因子的 IC 和 ICIR 比较稳定？给出证据和限制。',
-  '比较 ROC20、RSQR20、STD20 的滚动 IC / ICIR 变化，并运行一次错位轮动回测告诉我参数和结果。',
-  '给我一个 3 因子候选组合，并说明 IC/IR 变差时如何用错位回测决定是否继续使用。',
-  '帮我看看贵州茅台当前的一组因子暴露：哪些高、哪些低，和它自身的近期分布相比如何？',
+  '现在这批 Alpha158 和自研因子里，哪些值得继续研究？团队给我下一步行动。',
+  '比较 ROC20、RSQR20、STD20：证据是什么？红队会反对什么？',
+  '我想继续研究自研 VWCLV_5，但不想污染留出——现在应该做什么？',
+  '我的研究台账里已经做过哪些自动研究？团队建议接下来不要重复什么？',
 ];
 
 const TOOL_GUIDE: { name: string; label: string; description: string }[] = [
-  { name: 'search_factors', label: '搜索因子', description: '158 因子目录搜索' },
+  { name: 'search_factors', label: '搜索因子', description: '158 内置 + 已登记自研' },
   { name: 'get_factor_detail', label: '因子历史评价', description: 'IC / ICIR / 分组 / 截面' },
   { name: 'run_factor_rotation', label: '错位轮动回测', description: '滚动 ICIR 选因子 + 净值' },
   { name: 'run_factor_backtest', label: '单因子回测', description: '做多因子值头部股票' },
@@ -49,24 +33,16 @@ const TOOL_GUIDE: { name: string; label: string; description: string }[] = [
   { name: 'get_factor_series', label: '个股因子序列', description: '单标的因子历史值' },
   { name: 'get_universe_ranking', label: '截面排行', description: '涨跌 / 成交额 / 涨速等' },
   { name: 'search_symbols', label: '股票搜索', description: '名称 → CN.SH.xxxxxx' },
+  { name: 'get_research_state', label: '自动研究台账', description: '已有轮次 / trial / 自动闸门' },
 ];
-
-interface AgentTrace {
-  id: string;
-  name: string;
-  args: string;
-  round: number;
-  status: 'running' | 'done' | 'error';
-  summary?: string;
-  resultPreview?: string;
-  error?: string;
-}
 
 interface AgentMessage {
   id: number;
   role: 'user' | 'assistant';
   content: string;
   traces?: AgentTrace[];
+  team?: TeamStep[];
+  mode?: 'team' | 'quick';
   error?: boolean;
 }
 
@@ -80,33 +56,70 @@ function cleanError(error: unknown): string {
   return text.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 }
 
-function summarizeToolResult(name: string, result: unknown): string {
-  const data = (result || {}) as Record<string, any>;
-  switch (name) {
-    case 'search_factors':
-      return `${data.totalMatches ?? 0} 个匹配 · ${(data.factors || []).slice(0, 5).map((factor: any) => factor.id).join(' / ') || '无'}`;
-    case 'get_factor_detail':
-      return `${data.factor?.id ?? ''} · RankIC ${data.metrics?.rankIc ?? '—'} · ICIR ${data.metrics?.icir ?? '—'} · ${data.sample?.evalDays ?? '—'} 日`;
-    case 'run_factor_rotation':
-      return `策略 ${data.metrics?.totalReturn != null ? `${(data.metrics.totalReturn * 100).toFixed(2)}%` : '—'} · 超额 ${data.metrics?.excessTotalReturn != null ? `${(data.metrics.excessTotalReturn * 100).toFixed(2)}%` : '—'} · ${data.params?.rebalanceCount ?? '—'} 期`;
-    case 'run_factor_backtest':
-      return `${data.factor?.id ?? ''} · 总收益 ${data.metrics?.totalReturn != null ? `${(data.metrics.totalReturn * 100).toFixed(2)}%` : '—'} · 夏普 ${data.metrics?.sharpe ?? '—'}`;
-    case 'get_symbol_factor_snapshot':
-      return `${data.symbol ?? ''} · ${(data.items || []).length} 个因子`;
-    case 'get_factor_series':
-      return `${data.symbol ?? ''} ${data.factor?.id ?? ''} · ${data.stats?.count ?? 0} 个点`;
-    case 'get_universe_ranking':
-      return `${data.sort ?? ''} · ${(data.items || []).length} 只 · 首位 ${(data.items || [])[0]?.name ?? '—'}`;
-    case 'search_symbols':
-      return `${data.total ?? 0} 个结果 · ${(data.items || []).slice(0, 3).map((item: any) => item.name).join(' / ') || '无'}`;
-    default:
-      return '工具执行完成';
-  }
+function TraceList({ traces }: { traces: AgentTrace[] }) {
+  if (!traces.length) return null;
+  return (
+    <div className="agent-traces">
+      {traces.map((trace) => (
+        <div className={`agent-trace ${trace.status}`} key={trace.id} data-tool={trace.name}>
+          <span className="agent-trace-icon">
+            {trace.status === 'running' && <span className="agent-spinner" />}
+            {trace.status === 'done' && <Check size={12} />}
+            {trace.status === 'error' && <CircleAlert size={12} />}
+          </span>
+          <div className="agent-trace-body">
+            <div className="agent-trace-line">
+              <strong>{TOOL_GUIDE.find((item) => item.name === trace.name)?.label || trace.name}</strong>
+              <code>{trace.name}</code>
+              <span>第 {trace.round} 轮</span>
+            </div>
+            <div className="agent-trace-summary">
+              {trace.summary || (trace.status === 'running' ? '执行中…' : trace.error || '')}
+            </div>
+            {(trace.args !== '{}' || trace.resultPreview) && (
+              <details className="agent-trace-details">
+                <summary>查看参数与结果摘要</summary>
+                <pre>{trace.args}{trace.resultPreview ? `\n\n${trace.resultPreview}` : ''}</pre>
+              </details>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
-function argsPreview(raw: string): string {
-  if (!raw) return '{}';
-  return raw.length > 500 ? `${raw.slice(0, 500)}…` : raw;
+function TeamStepCard({ step }: { step: TeamStep }) {
+  const [open, setOpen] = useState(step.role === 'lead' || step.status === 'running' || step.status === 'error');
+  useEffect(() => {
+    if (step.status === 'running' || step.status === 'error') setOpen(true);
+  }, [step.status]);
+  const role = TEAM_ROLES.find((item) => item.id === step.role);
+  return (
+    <details
+      className={`agent-team-step ${step.status} role-${step.role}`}
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>
+        <span className={`agent-team-role role-${step.role}`}>{roleLabel(step.role)}</span>
+        <strong>{step.title}</strong>
+        <span className="agent-team-duty">{role?.duty}</span>
+        <span className={`agent-team-state ${step.status}`}>
+          {step.status === 'running' && <><span className="agent-spinner" /> 进行中</>}
+          {step.status === 'done' && <><Check size={11} /> 已提交</>}
+          {step.status === 'error' && <><CircleAlert size={11} /> 失败</>}
+          {step.status === 'pending' && '等待'}
+        </span>
+      </summary>
+      <div className="agent-team-step-body">
+        <div className="agent-team-task">{step.task}</div>
+        <TraceList traces={step.traces} />
+        {step.content && <div className="agent-message-text">{step.content}</div>}
+        {step.error && <div className="agent-team-error">{step.error}</div>}
+      </div>
+    </details>
+  );
 }
 
 interface AgentModalProps {
@@ -129,9 +142,8 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
   const [conversationVersion, setConversationVersion] = useState(0);
 
   const messageId = useRef(0);
-  const traceId = useRef(0);
   const runningRef = useRef(false);
-  const convoRef = useRef<LlmApiMessage[]>([SYSTEM_MESSAGE]);
+  const convoRef = useRef<LlmApiMessage[]>([]);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -206,7 +218,7 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
   const clearConversation = () => {
     if (runningRef.current) return;
     setMessages([]);
-    convoRef.current = [SYSTEM_MESSAGE];
+    convoRef.current = [];
     setChatError(null);
     setInput('');
     setConversationVersion((v) => v + 1);
@@ -216,17 +228,15 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
     setMessages((prev) => prev.map((message) => (message.id === assistantId ? updater(message) : message)));
   };
 
-  const addTrace = (assistantId: number, trace: AgentTrace) => {
+  const upsertTeamStep = (assistantId: number, step: TeamStep) => {
     updateAssistant(assistantId, (message) => ({
       ...message,
-      traces: [...(message.traces || []), trace],
-    }));
-  };
-
-  const patchTrace = (assistantId: number, id: string, patch: Partial<AgentTrace>) => {
-    updateAssistant(assistantId, (message) => ({
-      ...message,
-      traces: (message.traces || []).map((trace) => (trace.id === id ? { ...trace, ...patch } : trace)),
+      team: (() => {
+        const team = message.team || [];
+        return team.some((item) => item.id === step.id)
+          ? team.map((item) => (item.id === step.id ? step : item))
+          : [...team, step];
+      })(),
     }));
   };
 
@@ -241,98 +251,35 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
     setRunning(true);
     setChatError(null);
     setInput('');
-    setTurnStatus('正在请求 LLM…');
+    setTurnStatus('研究负责人正在分派任务…');
 
     const userMessage: AgentMessage = { id: ++messageId.current, role: 'user', content: text };
     const assistantId = ++messageId.current;
-    const placeholder: AgentMessage = { id: assistantId, role: 'assistant', content: '', traces: [] };
+    const placeholder: AgentMessage = { id: assistantId, role: 'assistant', content: '', team: [] };
     setMessages((prev) => [...prev, userMessage, placeholder]);
     setConversationVersion((v) => v + 1);
 
-    const turnConvo: LlmApiMessage[] = [...convoRef.current, { role: 'user', content: text }];
     try {
-      let finalText = '';
-      let exhausted = false;
-      for (let round = 0; round < 7; round += 1) {
-        setTurnStatus(round === 0 ? '正在请求 LLM…' : `模型正在分析工具结果（第 ${round + 1} 轮）…`);
-        const response = await window.tdxview.llm.chat({
-          messages: turnConvo,
-          tools: AGENT_TOOLS,
-          temperature: 0.2,
-        });
-        if (response.content && response.toolCalls.length === 0) {
-          finalText = response.content.trim();
-          break;
-        }
-        if (response.toolCalls.length === 0) {
-          finalText = response.content.trim() || '模型没有返回可显示内容，请重试。';
-          break;
-        }
-        const calls = response.toolCalls.map((call, idx) => ({
-          ...call,
-          id: call.id || `call-${round}-${idx}`,
-        }));
-        turnConvo.push({
-          role: 'assistant',
-          content: response.content || null,
-          tool_calls: calls.map((call) => ({
-            id: call.id,
-            type: 'function',
-            function: { name: call.name, arguments: call.arguments },
-          })),
-        });
-        if (response.content) {
-          updateAssistant(assistantId, (message) => ({ ...message, content: response.content }));
-        }
-        for (const call of calls) {
-          const id = `trace-${++traceId.current}`;
-          addTrace(assistantId, {
-            id,
-            name: call.name,
-            args: argsPreview(call.arguments),
-            round: round + 1,
-            status: 'running',
-          });
-          setTurnStatus(`正在执行本地工具：${call.name}…`);
-          let result: unknown = null;
-          let errorText: string | null = null;
-          try {
-            result = await executeAgentTool(call.name, call.arguments);
-          } catch (err) {
-            errorText = cleanError(err);
-          }
-          if (errorText) {
-            patchTrace(assistantId, id, { status: 'error', error: errorText, summary: '工具执行失败' });
-            turnConvo.push({
-              role: 'tool',
-              tool_call_id: call.id,
-              name: call.name,
-              content: JSON.stringify({ error: errorText }),
-            });
-          } else {
-            const summary = summarizeToolResult(call.name, result);
-            const json = JSON.stringify(result ?? null);
-            const content = json.length > 40000 ? `${json.slice(0, 40000)}…（结果过长，已截断）` : json;
-            patchTrace(assistantId, id, {
-              status: 'done',
-              summary,
-              resultPreview: content.length > 5000 ? `${content.slice(0, 5000)}…` : content,
-            });
-            turnConvo.push({ role: 'tool', tool_call_id: call.id, name: call.name, content });
-          }
-        }
-        if (round === 6) exhausted = true;
-      }
-      if (!finalText) {
-        finalText = exhausted
-          ? '已达到 7 轮工具调用上限；请缩小问题范围或补充约束后再试。'
-          : '模型没有返回最终文本，请重试。';
-      }
-      turnConvo.push({ role: 'assistant', content: finalText });
-      convoRef.current = turnConvo.length > 70
-        ? [SYSTEM_MESSAGE, ...turnConvo.slice(-60).filter((message) => message.role !== 'system')]
-        : turnConvo;
-      updateAssistant(assistantId, (message) => ({ ...message, content: finalText }));
+      const result = await runAgentTeam({
+        question: text,
+        history: convoRef.current,
+        observer: {
+          onStatus: setTurnStatus,
+          onStep: (step) => upsertTeamStep(assistantId, step),
+        },
+      });
+      const nextHistory: LlmApiMessage[] = [
+        ...convoRef.current,
+        { role: 'user', content: text },
+        { role: 'assistant', content: result.final },
+      ];
+      convoRef.current = nextHistory.slice(-20);
+      updateAssistant(assistantId, (message) => ({
+        ...message,
+        content: result.final,
+        team: result.steps,
+        mode: result.mode,
+      }));
     } catch (err) {
       const messageText = cleanError(err);
       setChatError(messageText);
@@ -361,13 +308,13 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
   const providersWithModels = llmConfig?.providers.filter((provider) => provider.models.length > 0) || [];
 
   return (
-    <div className="factor-modal agent-modal" role="dialog" aria-modal="true" aria-label="AI 因子研究员">
+    <div className="factor-modal agent-modal" role="dialog" aria-modal="true" aria-label="因子研究 Agent 团队">
       <header className="factor-header agent-header">
         <div className="factor-header-title">
           <span className="factor-header-icon"><Bot size={20} /></span>
           <div>
-            <div className="factor-header-kicker">Factor Research Copilot · Tool-using Agent</div>
-            <h1>AI 因子研究员 <span>Local-factor Agent</span></h1>
+            <div className="factor-header-kicker">Research Team · LLM Orchestrated · Read-only Tools</div>
+            <h1>因子研究 Agent 团队 <span>4 roles</span></h1>
           </div>
         </div>
         <div className={`agent-llm-pill ${llmConfig?.configured ? 'connected' : ''}`}>
@@ -376,7 +323,7 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
             ? `LLM 可用 · ${activeProvider?.id} / ${llmConfig.activeModel}`
             : configLoading ? '读取 LLM 配置…' : 'LLM 尚未配置'}
         </div>
-        <div className="agent-header-privacy">行情与因子计算在本机；仅对话请求经主进程发往你配置的 LLM</div>
+        <div className="agent-header-privacy">负责人分派 · 侦探找候选 · 验证工程师取证 · 红队审查；行情与计算在本机，仅多轮对话请求发往你配置的 LLM</div>
         <button className="iconbtn agent-close" title="关闭 AI 研究（Esc）" aria-label="关闭 AI 研究" onClick={onClose}>
           <X size={19} />
         </button>
@@ -387,17 +334,16 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
           <div className="agent-chat" ref={chatScrollRef} data-conversation-version={conversationVersion}>
             {messages.length === 0 && (
               <div className="agent-empty">
-                <span className="agent-empty-icon"><Sparkles size={24} /></span>
-                <h2>让 Agent 用本地因子数据回答</h2>
+                <span className="agent-empty-icon"><Users size={24} /></span>
+                <h2>让 Agent 团队用本地因子数据回答</h2>
                 <p>
-                  它会先查因子目录、IC/ICIR、滚动 ICIR 与错位回测，再给出结论。不会凭记忆编造数据；
-                  所有工具都是只读本机 worker。
+                  研究负责人先拆任务，因子侦探从 158 个内置因子和已登记自研因子里找候选，
+                  验证工程师只认本地工具数字，反方审稿人再挑错，最后由负责人告诉你下一步做什么。
                 </p>
                 <div className="agent-capabilities">
-                  <span><Check size={12} /> 158 因子搜索与比较</span>
-                  <span><Check size={12} /> IC / ICIR 是否随时间变差</span>
-                  <span><Check size={12} /> 错位轮动的因子选择与净值</span>
-                  <span><Check size={12} /> 个股因子暴露与排行</span>
+                  {TEAM_ROLES.map((role) => (
+                    <span key={role.id}><Check size={12} /> {role.label}：{role.duty}</span>
+                  ))}
                 </div>
                 <div className="agent-examples">
                   {EXAMPLE_PROMPTS.map((prompt) => (
@@ -417,33 +363,13 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
                     <span className="agent-avatar"><Bot size={15} /></span>
                   )}
                   <div className={`agent-message ${message.role} ${message.error ? 'error' : ''}`}>
-                    {message.role === 'assistant' && message.traces && message.traces.length > 0 && (
-                      <div className="agent-traces">
-                        {message.traces.map((trace) => (
-                          <div className={`agent-trace ${trace.status}`} key={trace.id} data-tool={trace.name}>
-                            <span className="agent-trace-icon">
-                              {trace.status === 'running' && <span className="agent-spinner" />}
-                              {trace.status === 'done' && <Check size={12} />}
-                              {trace.status === 'error' && <CircleAlert size={12} />}
-                            </span>
-                            <div className="agent-trace-body">
-                              <div className="agent-trace-line">
-                                <strong>{TOOL_GUIDE.find((item) => item.name === trace.name)?.label || trace.name}</strong>
-                                <code>{trace.name}</code>
-                                <span>第 {trace.round} 轮</span>
-                              </div>
-                              <div className="agent-trace-summary">
-                                {trace.summary || (trace.status === 'running' ? '执行中…' : trace.error || '')}
-                              </div>
-                              {(trace.args !== '{}' || trace.resultPreview) && (
-                                <details className="agent-trace-details">
-                                  <summary>查看参数与结果摘要</summary>
-                                  <pre>{trace.args}{trace.resultPreview ? `\n\n${trace.resultPreview}` : ''}</pre>
-                                </details>
-                              )}
-                            </div>
-                          </div>
-                        ))}
+                    {message.role === 'assistant' && message.team && message.team.length > 0 && (
+                      <div className="agent-team-run">
+                        <div className="agent-team-run-head">
+                          <span><Users size={13} /> Agent 团队协作</span>
+                          <em>{message.mode === 'quick' ? '负责人直接处理' : '负责人 → 侦探 → 验证 → 红队 → 负责人'}</em>
+                        </div>
+                        {message.team.map((step) => <TeamStepCard key={step.id} step={step} />)}
                       </div>
                     )}
                     {message.content && <div className="agent-message-text">{message.content}</div>}
@@ -452,7 +378,7 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
                         <span className="agent-spinner" /> {turnStatus || '正在研究…'}
                       </div>
                     )}
-                    {!message.content && !running && message.role === 'assistant' && !message.error && !message.traces?.length && (
+                    {!message.content && !running && message.role === 'assistant' && !message.error && !message.traces?.length && !(message.team?.length) && (
                       <div className="agent-message-text muted">（空回复）</div>
                     )}
                   </div>
@@ -475,13 +401,13 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
               value={input}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={onInputKeyDown}
-              placeholder={llmConfig?.configured ? '问一个因子研究问题，例如：ROC20 与 RSQR20 的滚动 ICIR 最近谁更稳定？' : '请先在右侧「管理模型提供商」中配置模型与 API Key，然后开始研究…'}
+              placeholder={llmConfig?.configured ? '向团队提问，例如：接下来应该验证哪个因子？或者：我的自动研究台账里有什么？' : '请先在右侧「管理模型提供商」中配置模型与 API Key，然后开始研究…'}
               rows={2}
               spellCheck={false}
               disabled={running}
             />
             <div className="agent-composer-actions">
-              <span>Enter 发送 · Shift+Enter 换行 · 最多 7 轮工具调用</span>
+              <span>负责人 → 侦探 → 验证 → 红队 → 负责人 · Enter 发送 · 可能多次调用 LLM</span>
               <button className="btn btn-primary btn-small agent-send" disabled={running || !input.trim() || !llmConfig?.configured} onClick={() => void submitPrompt()}>
                 <Send size={13} /> {running ? '研究进行中…' : '发送'}
               </button>
@@ -490,6 +416,26 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
         </section>
 
         <aside className="agent-side">
+          <section className="agent-card agent-team-roster">
+            <div className="agent-card-head">
+              <h3><Users size={14} /> Agent 团队 <span>{TEAM_ROLES.length} 角色</span></h3>
+            </div>
+            <div className="agent-team-list">
+              {TEAM_ROLES.map((role, index) => (
+                <div className={`agent-team-member role-${role.id}`} key={role.id}>
+                  <span className={`agent-team-role role-${role.id}`}>{role.short}</span>
+                  <div>
+                    <b>{index === 0 ? `负责人 · ${role.label}` : role.label}</b>
+                    <span>{role.duty}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="agent-team-note">
+              每个角色独立上下文、独立工具子集与调用预算。负责人分派后，侦探→验证→红队依次交接；红队判 downgrade/reject 时最终结论必须降级。
+            </p>
+          </section>
+
           <section className="agent-card">
             <div className="agent-card-head">
               <h3><Settings2 size={14} /> 模型连接</h3>
@@ -577,9 +523,9 @@ export function AgentModal({ open, onClose }: AgentModalProps) {
 
           <section className="agent-card agent-boundary">
             <h3><CircleAlert size={14} /> 研究边界</h3>
-            <p>Agent 只调用本地只读工具，不连接券商、不下单；不会执行文件或任意网络工具。模型输出可能有误，请以工具结果与原始数据为准。</p>
-            <p>ICIR 为日度 RankIC 均值 / 样本标准差（未年化）；轮动信号默认错位 2 个交易日，仅使用 IC cutoff 及之前的数据。</p>
-            <p>固定最新成交额前 300 只样本池会带来幸存者偏差；未复权，未建模交易约束。历史回测不代表未来。</p>
+            <p>团队成员只调用本地只读工具，不连接券商、不下单；不会执行文件或任意网络工具。模型输出可能有误，请以工具结果与原始数据为准。</p>
+            <p>负责人和红队不能绕过数据边界。现有自动研究称为 legacy auto：一次调用已看过训练/验证/留出，只是自动闸门，不是严格 holdout 验证。</p>
+            <p>样本池为历史 PIT 每日成交额前 N 只、后复权；仓库仅含当前上市标的，仍缺退市历史、停牌/涨跌停、ST、行业/市值中性化。历史回测不代表未来。</p>
           </section>
 
           <button className="btn btn-secondary btn-small agent-clear" disabled={running || messages.length === 0} onClick={clearConversation}>

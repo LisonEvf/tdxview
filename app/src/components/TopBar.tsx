@@ -73,7 +73,7 @@ export function TopBar({
       : liveState === 'live'
         ? '实时行情'
         : '实时连接中';
-  const liveDate = liveMode && liveState === 'live' && liveClock ? liveClock : health ? health.asOf : '读取中…';
+  const liveDate = liveMode && liveState === 'live' && liveClock ? liveClock : health ? health.asOf || '无本地数据' : '读取中…';
   const liveTitle = !liveMode
     ? '当前显示本地历史快照。点击通过 TDX 上游 TCP 开启可选的实时行情'
     : liveState === 'error'

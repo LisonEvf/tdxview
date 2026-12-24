@@ -55,12 +55,89 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
           choices: [{ index: 0, message, finish_reason: finishReason }],
           usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
         });
+        const systemText = messages
+          .filter((message) => message.role === 'system')
+          .map((message) => String(message.content || ''))
+          .join('\n');
         const noTools = !Array.isArray(payload.tools) || payload.tools.length === 0;
+        const toolMessages = messages.filter((message) => message.role === 'tool');
+        // Multi-agent team protocol: lead (plan) → scout → validator → red team → lead synthesis.
+        if (systemText.includes('只输出一个 JSON 对象')) {
+          completion({
+            role: 'assistant',
+            content: JSON.stringify({
+              route: 'team',
+              objective: '搜索 ROC 相关因子并给出下一步验证',
+              summary: '负责人分派：侦探找候选，验证工程师用台账取证，红队审查。',
+              assignments: [
+                { role: 'scout', task: '搜索 ROC 相关因子，给出候选。' },
+                { role: 'validator', task: '读取研究台账并给出验证边界。' },
+                { role: 'redteam', task: '检查结论是否超出证据。' },
+              ],
+            }),
+          });
+          return;
+        }
+        if (systemText.includes('现在负责把团队取证结果综合')) {
+          const final = '## 结论\n模拟 LLM Agent 团队已完成演示：候选来自工具，当前只是流程验证，不是因子有效性结论。\n## 团队依据\n因子侦探搜到 ROC 候选；验证工程师读取台账；红队认为证据不足。\n## 风险与限制\n历史统计不代表未来；退市/停牌/涨跌停仍未建模。\n## 你现在应该做什么\n下一步用 get_factor_detail 或 run_factor_rotation 做独立验证。';
+          mockState.final = true;
+          mockState.answers.push(final);
+          completion({ role: 'assistant', content: final });
+          return;
+        }
         if (noTools) {
           completion({ role: 'assistant', content: 'OK' });
           return;
         }
-        const toolMessages = messages.filter((message) => message.role === 'tool');
+        if (systemText.includes('「因子侦探」')) {
+          if (toolMessages.length === 0) {
+            mockState.toolCalls += 1;
+            completion({
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: 'call_mock_scout_search',
+                type: 'function',
+                function: { name: 'search_factors', arguments: JSON.stringify({ query: 'ROC', limit: 3 }) },
+              }],
+            }, 'tool_calls');
+            return;
+          }
+          let found = [];
+          try {
+            const parsed = JSON.parse(toolMessages[toolMessages.length - 1].content);
+            found = (parsed.factors || []).map((factor) => factor.id);
+          } catch (_) {}
+          const text = `模拟 LLM · 因子侦探报告：候选 ${found.join('、') || '（空）'}；它们来自 search_factors，仅为机制候选，待验证。`;
+          mockState.answers.push(text);
+          completion({ role: 'assistant', content: text });
+          return;
+        }
+        if (systemText.includes('「验证工程师」')) {
+          if (toolMessages.length === 0) {
+            mockState.toolCalls += 1;
+            completion({
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: 'call_mock_validator_state',
+                type: 'function',
+                function: { name: 'get_research_state', arguments: JSON.stringify({ limit: 3 }) },
+              }],
+            }, 'tool_calls');
+            return;
+          }
+          const text = '模拟 LLM · 验证工程师报告：已读取自动研究台账；现有自动研究是 legacy auto，已经看过留出，不能当严格 G4。需要独立窗口验证。';
+          mockState.answers.push(text);
+          completion({ role: 'assistant', content: text });
+          return;
+        }
+        if (systemText.includes('独立「反方审稿人」')) {
+          const text = '模拟 LLM · 红队判决：downgrade。只有目录搜索和台账摘要，缺少独立因子详情与轮动证据；当前不能声称已验证。';
+          mockState.answers.push(text);
+          completion({ role: 'assistant', content: text });
+          return;
+        }
         if (toolMessages.length === 0) {
           mockState.toolCalls += 1;
           completion({
@@ -81,7 +158,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         } catch (_) {
           found = [];
         }
-        const answer = `结论：本轮模拟 LLM 已通过本地工具检索到候选因子 ${found.join('、') || '（空）'}。\n关键证据：这些 ID 来自 search_factors 的本地工具返回；这只是 LLM 连接与工具调用验证，不是投资结论。\n风险与局限：固定最新成交额前 300 样本、未复权；模型输出需要人工核验。\n下一步验证：用 get_factor_detail 或 run_factor_rotation 对候选做滚动 IC/ICIR 检验。`;
+        const answer = `结论：本轮模拟 LLM 已通过本地工具检索到候选因子 ${found.join('、') || '（空）'}。\n关键证据：这些 ID 来自 search_factors 的本地工具返回；这只是 LLM 连接与工具调用验证，不是投资结论。\n风险与局限：历史 PIT 成交额样本池 + 后复权；退市/停牌/涨跌停仍未完整建模；模型输出需要人工核验。\n下一步验证：用 get_factor_detail 或 run_factor_rotation 对候选做滚动 IC/ICIR 检验。`;
         mockState.final = true;
         mockState.answers.push(answer);
         completion({ role: 'assistant', content: answer });
@@ -490,7 +567,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await clickText('.factor-cat-tab', '趋势与回归');
     await waitFor(`Array.from(document.querySelectorAll('.factor-list-item')).some(el => el.textContent.includes('RSQR20'))`, 5000, 'trend category');
     await clickJs(`Array.from(document.querySelectorAll('.factor-list-item')).find(el => el.textContent.includes('RSQR20'))`);
-    await waitFor(`document.querySelector('.factor-id-big')?.textContent.trim() === 'RSQR20'`, 5000, 'RSQR20 selected');
+    // PIT/HFQ factor detail recomputes on demand and may take longer than the old fixed-pool path.
+    await waitFor(`document.querySelector('.factor-id-big')?.textContent.trim() === 'RSQR20'`, 90000, 'RSQR20 selected');
     await waitFor(`document.querySelectorAll('.factor-metric-card').length === 5 && document.querySelectorAll('.factor-table tbody tr').length >= 10`, 30000, 'RSQR20 detail loaded');
     const rsqr = await evalJs(`({id:document.querySelector('.factor-id-big')?.textContent, expr:document.querySelector('.factor-expression-row code')?.textContent, metrics:Array.from(document.querySelectorAll('.factor-metric-card strong')).map(x=>x.textContent)})`, false);
     console.log('RSQR20', JSON.stringify(rsqr));
@@ -566,6 +644,24 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await waitFor(`document.querySelector('.settings-modal')`, 5000, 'settings modal');
     const settingsInfo = await evalJs(`({sections:Array.from(document.querySelectorAll('.settings-section h3')).map(x=>x.innerText), text:document.querySelector('.settings-modal')?.innerText.includes('stdio JSONL')})`, false);
     console.log('SETTINGS', JSON.stringify(settingsInfo));
+    await waitFor(`document.querySelector('[data-snapshot-watch-toggle]')?.checked === true`, 5000, 'snapshot watcher toggle starts enabled');
+    await clickJs(`document.querySelector('[data-snapshot-watch-toggle]')`);
+    await waitFor(`document.querySelector('[data-snapshot-watch-toggle]')?.checked === false`, 3000, 'snapshot watcher toggle disabled');
+    const watchOff = await evalJs(`window.tdxview.snapshotWatch.get()`, true);
+    await clickJs(`document.querySelector('[data-snapshot-watch-toggle]')`);
+    await waitFor(`document.querySelector('[data-snapshot-watch-toggle]')?.checked === true`, 3000, 'snapshot watcher toggle re-enabled');
+    const watchOn = await evalJs(`window.tdxview.snapshotWatch.get()`, true);
+    console.log('SNAPSHOT_WATCH_TOGGLE', JSON.stringify({ off: watchOff, on: watchOn }));
+    if (watchOff.enabled !== false || watchOn.enabled !== true) throw new Error('snapshot watcher toggle IPC did not change enabled state');
+    await waitFor(`document.querySelector('[data-snapshot-due-toggle]')?.checked === true`, 3000, 'due alert toggle starts enabled');
+    await clickJs(`document.querySelector('[data-snapshot-due-toggle]')`);
+    await waitFor(`document.querySelector('[data-snapshot-due-toggle]')?.checked === false`, 3000, 'due alert disabled');
+    const dueOff = await evalJs(`window.tdxview.snapshotWatch.get()`, true);
+    await clickJs(`document.querySelector('[data-snapshot-due-toggle]')`);
+    await waitFor(`document.querySelector('[data-snapshot-due-toggle]')?.checked === true`, 3000, 'due alert re-enabled');
+    const dueOn = await evalJs(`window.tdxview.snapshotWatch.get()`, true);
+    console.log('SNAPSHOT_DUE_TOGGLE', JSON.stringify({ off: dueOff, on: dueOn }));
+    if (dueOff.dueEnabled !== false || dueOn.dueEnabled !== true) throw new Error('due alert toggle IPC did not change dueEnabled state');
     await shot('e2e-10-settings.png');
     await clickJs(`document.querySelector('.settings-modal .iconbtn')`);
     await waitFor(`!document.querySelector('.settings-modal')`, 3000, 'settings closed');
@@ -687,9 +783,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await setInput('.agent-input', '用工具搜索 ROC 相关因子，并说明下一步如何验证。');
     await waitFor(`document.querySelector('.agent-send') && !document.querySelector('.agent-send').disabled`, 3000, 'agent send enabled');
     await clickJs(`document.querySelector('.agent-send')`);
-    await waitFor(`document.querySelector('.agent-message.assistant .agent-trace.done[data-tool="search_factors"]') && Array.from(document.querySelectorAll('.agent-message.assistant .agent-message-text')).some(el => el.textContent.includes('模拟 LLM'))`, 30000, 'agent tool loop completed');
-    const agentInfo = await evalJs(`({ pill:document.querySelector('.agent-llm-pill')?.textContent.replace(/\\n/g,' ').trim(), configStatus:document.querySelector('.llm-config-status')?.textContent.trim(), userMessages:document.querySelectorAll('.agent-message.user').length, assistantMessages:document.querySelectorAll('.agent-message.assistant').length, traces:Array.from(document.querySelectorAll('.agent-trace')).map(el=>({tool:el.dataset.tool, done:el.classList.contains('done')})), answer:Array.from(document.querySelectorAll('.agent-message.assistant .agent-message-text')).map(el=>el.textContent).join('\\n').slice(0,1200), toolCountText:document.querySelector('.agent-card:nth-child(2) h3 span')?.textContent })`, false);
+    await waitFor(`document.querySelector('.agent-message.assistant .agent-trace.done[data-tool="search_factors"]') && Array.from(document.querySelectorAll('.agent-message.assistant .agent-message-text')).some(el => el.textContent.includes('模拟 LLM Agent 团队')) && !document.querySelector('.agent-thinking')`, 30000, 'agent team tool loop completed');
+    const agentInfo = await evalJs(`({ pill:document.querySelector('.agent-llm-pill')?.textContent.replace(/\\n/g,' ').trim(), configStatus:document.querySelector('.llm-config-status')?.textContent.trim(), userMessages:document.querySelectorAll('.agent-message.user').length, assistantMessages:document.querySelectorAll('.agent-message.assistant').length, traces:Array.from(document.querySelectorAll('.agent-trace')).map(el=>({tool:el.dataset.tool, done:el.classList.contains('done')})), teamSteps:Array.from(document.querySelectorAll('.agent-team-step')).map(el=>({role:el.querySelector('.agent-team-role')?.textContent, state:el.querySelector('.agent-team-state')?.textContent.trim()})), answer:Array.from(document.querySelectorAll('.agent-message.assistant .agent-message-text')).map(el=>el.textContent).join('\\n').slice(0,1200), teamCountText:document.querySelector('.agent-team-roster h3 span')?.textContent })`, false);
     console.log('AGENT', JSON.stringify(agentInfo));
+    if (!Array.isArray(agentInfo.teamSteps) || agentInfo.teamSteps.length < 4) {
+      throw new Error('agent team did not render plan + three specialist contributions');
+    }
     await shot('e2e-17-ai-agent.png');
 
     // DSH-style provider management: add a custom provider, discover models,
@@ -754,9 +853,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // Auto factor research: deterministic split + screening + combination gate
     // + persistent research ledger, then idempotent reuse of the same snapshot.
     actionLog.push('auto factor research');
+    await evalJs(`window.localStorage.setItem('tdxview.strictResearch.lastSeenAsOf', '2026-12-17')`, false);
     await clickText('.topnav-item', '自动研究');
     await waitFor(`document.querySelector('.research-modal') && document.querySelector('.research-factors')`, 5000, 'auto research modal open');
-    await waitFor(`document.querySelector('.research-decision') && document.querySelectorAll('.research-candidate-row').length >= 10 && !document.querySelector('.research-banner.running')`, 90000, 'auto research round loaded');
+    await waitFor(`document.querySelector('.strict-snapshot-notice')?.textContent.includes('2026-12-17') && document.querySelector('.strict-snapshot-notice')?.textContent.includes('2026-12-18')`, 5000, 'new snapshot notice visible');
+    // M1 computes 26 factors over the full PIT union history; default legacy round is ~3 minutes on this machine.
+    await waitFor(`document.querySelector('.research-decision') && document.querySelectorAll('.research-candidate-row').length >= 10 && !document.querySelector('.research-banner.running')`, 300000, 'auto research round loaded');
     const researchInfo = await evalJs(`({ decision:document.querySelector('.research-decision')?.innerText.replace(/\\n/g,' '), gatePassed:Number(document.querySelector('.research-decision')?.dataset.gatePassed), evaluated:Number(document.querySelector('[data-metric="evaluated"] strong')?.textContent), passed:Number(document.querySelector('[data-metric="passed"] strong')?.textContent), trials:Number(document.querySelector('[data-metric="trials"] strong')?.textContent), seeds:document.querySelector('[data-metric="seeds"] em')?.textContent.trim(), rows:document.querySelectorAll('.research-candidate-row').length, validRows:document.querySelectorAll('.research-candidate-row[data-status="validated"]').length, split:document.querySelector('.research-split-bar')?.innerText.replace(/\\n/g,' '), historyRows:document.querySelectorAll('.research-history-row').length, summary:Array.from(document.querySelectorAll('.research-summary-grid > div')).map(el=>el.innerText.replace(/\\n/g,' ')).slice(0,6), firstCandidate:document.querySelector('.research-candidate-row')?.dataset.candidateId, firstStatus:document.querySelector('.research-candidate-row')?.dataset.status })`, false);
     console.log('RESEARCH', JSON.stringify(researchInfo));
     await shot('e2e-19-auto-research.png');
@@ -770,6 +872,79 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await waitFor(`document.querySelector('.research-notice')?.textContent.includes('复用既有轮次')`, 10000, 'auto research reuse notice');
     const researchReuse = await evalJs(`({ historyRows:document.querySelectorAll('.research-history-row').length, trials:Number(document.querySelector('[data-metric="trials"] strong')?.textContent), notice:document.querySelector('.research-notice')?.innerText.replace(/\\n/g,' '), roundHead:document.querySelector('.research-round-head h2')?.textContent.trim() })`, false);
     console.log('RESEARCH_REUSE', JSON.stringify(researchReuse));
+    // One trigger: mine factors, pass eligible positive winners into rotation,
+    // then render one explicit use / cash / observe decision.
+    actionLog.push('one-trigger auto decision');
+    await clickJs(`document.querySelector('[data-auto-decision-run="1"]')`);
+    await waitFor(`document.querySelector('.auto-decision') && !document.querySelector('.auto-decision-error') && !document.querySelector('[data-auto-decision-run="1"]')?.disabled`, 300000, 'one-trigger auto decision completed');
+    const autoDecisionInfo = await evalJs(`({ action:document.querySelector('.auto-decision')?.dataset.autoDecision, headline:document.querySelector('.auto-decision-head strong')?.innerText.trim(), detail:document.querySelector('.auto-decision-detail')?.innerText.trim(), chain:document.querySelector('.auto-decision-chain')?.innerText.replace(/\\n/g,' '), factors:Array.from(document.querySelectorAll('.auto-decision-factors span')).map(el=>el.innerText.replace(/\\n/g,' ')), error:document.querySelector('.auto-decision-error')?.innerText||null })`, false);
+    console.log('AUTO_DECISION', JSON.stringify(autoDecisionInfo));
+    if (!['use', 'cash', 'observe', 'blocked'].includes(autoDecisionInfo.action) || !autoDecisionInfo.headline) throw new Error('one-trigger auto decision did not render a valid decision');
+    await shot('e2e-21-auto-decision.png');
+    // Strict P2 panel: train/validation-only screen, freeze, and consumed-holdout blocking.
+    actionLog.push('strict P2 research');
+    await waitFor(`document.querySelector('.strict-g0b')?.textContent.includes('G0b 未就绪') && document.querySelector('.strict-g0b')?.textContent.includes('pit_st')`, 5000, 'strict G0b gap warning visible');
+    await waitFor(`document.querySelector('.strict-g0b')?.textContent.includes('涨停候选') && document.querySelector('.strict-g0b')?.textContent.includes('尚未接入回测/gate')`, 5000, 'partial tradability diagnostics visible');
+    const tradToggleBefore = await evalJs(`document.querySelector('[data-strict-trad-gate="requireTradability"]')?.checked`, false);
+    if (tradToggleBefore !== false) throw new Error('requireTradability checkbox should default to unchecked');
+    await clickJs(`document.querySelector('[data-strict-trad-gate="requireTradability"]')`);
+    await waitFor(`document.querySelector('[data-strict-trad-gate="requireTradability"]')?.checked === true`, 3000, 'requireTradability checkbox checked');
+    await setInput('.research-factors', 'ROC20');
+    await waitFor(`document.querySelector('.research-factors')?.value === 'ROC20'`, 3000, 'strict candidate list set');
+    await clickJs(`Array.from(document.querySelectorAll('.strict-actions button')).find((b) => b.textContent.includes('严格预筛'))`);
+    await waitFor(`document.querySelector('.strict-batch') && document.querySelectorAll('.strict-candidate-list .strict-candidate').length >= 1 && document.querySelector('.strict-counts')?.textContent.includes('预筛 1 / 1')`, 30000, 'strict P2 screen completed');
+    await waitFor(`document.querySelector('.strict-split')?.textContent.includes('涨跌停暴露') && document.querySelector('.strict-split')?.textContent.includes('仅诊断，未剔除')`, 5000, 'validation tradability exposure visible');
+    await waitFor(`document.querySelector('.strict-candidate')?.textContent.includes('约束影子门 通过') && document.querySelector('.strict-candidate')?.textContent.includes('exit 跌停顺延至可卖后超额') && document.querySelector('.strict-candidate')?.textContent.includes('选中行受限') && document.querySelector('.strict-candidate')?.textContent.includes('规则未知')`, 5000, 'tradability shadow and constrained metrics visible');
+    await clickJs(`Array.from(document.querySelectorAll('.strict-actions button')).find((b) => b.textContent.includes('冻结'))`);
+    await waitFor(`document.querySelector('.strict-counts')?.textContent.includes('冻结 1') && document.querySelector('.strict-next')?.textContent.includes('留出已消费')`, 5000, 'strict P2 frozen and holdout blocked');
+    const strictInfo = await evalJs(`({ batch:document.querySelector('.strict-batch-head b')?.textContent.trim(), counts:document.querySelector('.strict-counts')?.textContent.trim(), candidate:document.querySelector('.strict-candidate')?.dataset.candidateId, status:document.querySelector('.strict-candidate')?.className, brief:document.querySelector('.strict-next')?.innerText.replace(/\\n/g,' '), revealDisabled:Array.from(document.querySelectorAll('.strict-actions button')).find((b) => b.textContent.includes('揭盲'))?.disabled, rows:document.querySelectorAll('.strict-candidate').length })`, false);
+    console.log('STRICT_P2', JSON.stringify(strictInfo));
+    if (!strictInfo.batch || strictInfo.revealDisabled !== true) throw new Error('strict P2 holdout was not blocked after legacy consumption');
+    const strictGateOption = await evalJs(`(async () => { const r = await window.tdxview.request('factor_research_p2_detail', { batchId: ${JSON.stringify(strictInfo.batch)} }); const c = r.screen?.candidates?.[0]; return { requireTradability:r.manifest?.params?.requireTradability, checkKeys:(c?.gate?.checks || []).map(x => x.key), totalChecks:c?.gate?.totalChecks, shadowPassed:c?.tradabilityShadow?.passed }; })()`, true);
+    console.log('STRICT_GATE_OPTION', JSON.stringify(strictGateOption));
+    if (strictGateOption.requireTradability !== true || !strictGateOption.checkKeys?.includes('entryConstrainedExcess') || !strictGateOption.checkKeys?.includes('exitDelayedExcess') || strictGateOption.totalChecks !== 11) throw new Error('strict tradability gate option was not applied');
+    await shot('e2e-18-strict-p2.png');
+    // Human pre-registration form: an idea card is created, never treated as evidence.
+    actionLog.push('hypothesis card UI');
+    await clickJs(`document.querySelector('.strict-hyp-form summary')`);
+    await setInput('[data-hyp-field="title"]', 'E2E 测试假设');
+    await setInput('[data-hyp-field="factors"]', 'ROC5');
+    await setSelect('[data-hyp-field="horizon"]', '10');
+    await setInput('[data-hyp-field="thesis"]', '只用于端到端验证假设卡登记，不是研究结论。');
+    await setInput('[data-hyp-field="falsify"]', '验证窗 bootstrap 下界 <= 0\n验证窗 HAC p 的 BH q > 0.10');
+    await clickJs(`document.querySelector('.strict-hyp-actions button[type="submit"]')`);
+    await waitFor(`document.querySelector('.strict-notice')?.textContent.includes('已登记人工假设卡') && document.querySelector('.strict-hypotheses')?.textContent.includes('E2E 测试假设')`, 10000, 'hypothesis card registered');
+    const hypothesisCard = await evalJs(`({ notice:document.querySelector('.strict-notice')?.innerText.trim(), list:document.querySelector('.strict-hypotheses')?.innerText.replace(/\\n/g,' '), title:document.querySelector('[data-hyp-field="title"]')?.value || '' })`, false);
+    console.log('HYPOTHESIS_CARD', JSON.stringify(hypothesisCard));
+    if (!hypothesisCard.notice?.includes('idea') || hypothesisCard.title !== '') throw new Error('hypothesis card registration UI did not complete as expected');
+    await shot('e2e-18b-hypothesis-card.png');
+    await clickJs(`document.querySelector('.strict-hyp-pick')`);
+    await waitFor(`document.querySelector('.research-factors')?.value === 'ROC5' && document.querySelector('[data-research-horizon]')?.value === '10'`, 3000, 'hypothesis quick-link applies factors and horizon');
+    const linkedHypothesisId = await evalJs(`document.querySelector('[data-strict-hypothesis-link]')?.value || ''`, false);
+    if (!linkedHypothesisId) throw new Error('hypothesis quick-link did not select the current pre-screen hypothesis');
+    console.log('HYPOTHESIS_LINK', JSON.stringify({ linkedHypothesisId }));
+    actionLog.push('hypothesis review UI');
+    const reviewHypothesisId = await evalJs(`document.querySelector('[data-review-field="hypothesisId"]')?.value || ''`, false);
+    if (!reviewHypothesisId) throw new Error('review form has no hypothesis card to select');
+    await clickJs(`document.querySelector('[data-review-field="hypothesisId"]').closest('details').querySelector('summary')`);
+    await setSelect('[data-review-field="outcome"]', 'still_open');
+    await setInput('[data-review-field="evidenceBatchId"]', strictInfo.batch);
+    await setInput('[data-review-field="note"]', 'E2E：仅验证复核追加流程，不构成因子结论。');
+    await setInput('[data-review-field="nextCheck"]', '2027-02-01');
+    await clickJs(`document.querySelector('[data-review-field="outcome"]').closest('form').querySelector('button[type="submit"]')`);
+    await waitFor(`document.querySelector('.strict-notice')?.textContent.includes('still_open')`, 10000, 'hypothesis review still_open appended');
+    const deferredReview = await evalJs(`(async () => { const r = await window.tdxview.request('factor_research_hypothesis_list', {}); const h = (r.hypotheses || []).find(x => x.hypothesisId === ${JSON.stringify(reviewHypothesisId)}); return { status:h?.status, nextCheck:h?.nextCheck, due:h?.due, lastReview:h?.lastReview?.outcome }; })()`, true);
+    await waitFor(`document.querySelector('[data-review-field="outcome"]').closest('form').querySelector('button[type="submit"]')?.disabled === false`, 5000, 'review form ready for second submission');
+    await setSelect('[data-review-field="outcome"]', 'falsified');
+    await setInput('[data-review-field="nextCheck"]', '');
+    await setInput('[data-review-field="note"]', 'E2E：复核为 falsified，不构成因子结论。');
+    await clickJs(`document.querySelector('[data-review-field="outcome"]').closest('form').querySelector('button[type="submit"]')`);
+    await waitFor(`document.querySelector('.strict-notice')?.textContent.includes('falsified') && document.querySelector('.strict-hypotheses')?.textContent.includes('falsified')`, 10000, 'hypothesis review falsified appended');
+    const hypothesisReview = await evalJs(`({ notice:document.querySelector('.strict-notice')?.innerText.trim(), list:document.querySelector('.strict-hypotheses')?.innerText.replace(/\\n/g,' '), id:${JSON.stringify(reviewHypothesisId)} })`, false);
+    console.log('HYPOTHESIS_REVIEW', JSON.stringify({ deferral: deferredReview, final: hypothesisReview }));
+    if (deferredReview.status !== 'idea' || deferredReview.nextCheck !== '2027-02-01' || deferredReview.due !== false || deferredReview.lastReview !== 'still_open') throw new Error('still_open review did not defer nextCheck');
+    if (!hypothesisReview.notice?.includes('falsified') || !hypothesisReview.list?.includes('falsified')) throw new Error('hypothesis review UI did not append falsified outcome');
+    await shot('e2e-18c-hypothesis-review.png');
     await clickJs(`document.querySelector('.research-close')`);
     await waitFor(`!document.querySelector('.research-modal')`, 3000, 'auto research modal closed');
 
@@ -839,6 +1014,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       researchInfo,
       researchDetail,
       researchReuse,
+      autoDecisionInfo,
       liveUpstreamInfo,
       mockLlm: { requests: mockState.requests, modelDiscoveries: mockState.modelDiscoveries, toolCalls: mockState.toolCalls, final: mockState.final, answers: mockState.answers.length },
       reloadedExpressions,

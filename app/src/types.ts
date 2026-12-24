@@ -52,17 +52,18 @@ export interface Health {
   transport: string;
   warehouseRoot: string;
   dataset: string;
-  asOf: string;
-  firstDate: string;
-  lastDate: string;
+  hasHistory: boolean;
+  asOf: string | null;
+  firstDate: string | null;
+  lastDate: string | null;
   dailyBars: number;
   dailySymbols: number;
   minuteRows: number;
   minuteDays: number;
-  minuteFirstDate: string;
-  minuteLastDate: string;
+  minuteFirstDate: string | null;
+  minuteLastDate: string | null;
   universeCount: number;
-  universeDate: string;
+  universeDate: string | null;
   tradingDays: number;
   tableCount: number;
   factorCount: number;
@@ -70,6 +71,101 @@ export interface Health {
   adjustType: string;
   currency: string;
   transportDescription: string;
+}
+
+export interface IngestRunSummary {
+  status: 'done' | 'skipped' | 'error' | string;
+  origin: 'auto' | 'manual' | string;
+  targetDate?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  counts?: Record<string, number | string | boolean | null>;
+  message?: string | null;
+  error?: string | null;
+  asOf?: string | null;
+  dailyBars?: number | null;
+  minuteRows?: number | null;
+}
+
+export interface IngestStatus {
+  enabled: boolean;
+  running: boolean;
+  phase: string;
+  origin?: string | null;
+  targetDate?: string | null;
+  progress: { done: number; total: number };
+  message?: string | null;
+  error?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  lastRun?: IngestRunSummary | null;
+  history?: IngestRunSummary[];
+  schedule?: {
+    afterClose: string;
+    pollSeconds: number;
+    retryMinutes: number;
+    maxAttemptsPerDay: number;
+  };
+  hasHistory?: boolean;
+  asOf?: string | null;
+  dailyBars?: number | null;
+  warehouseRoot?: string;
+}
+
+export interface BackfillJob {
+  start: string;
+  end: string;
+  datasets: string[];
+  scope?: string;
+  requestedSymbols?: number | null;
+  symbols?: number;
+  tradingDays?: number | null;
+  missingDaily?: number | null;
+  missingMinute?: number | null;
+}
+
+export interface BackfillRunSummary {
+  status: 'done' | 'skipped' | 'error' | 'cancelled' | string;
+  start: string;
+  end: string;
+  datasets: string[];
+  scope?: string | null;
+  symbols?: number;
+  tradingDays?: number | null;
+  missingDaily?: number | null;
+  missingMinute?: number | null;
+  counts?: Record<string, number | string | boolean | null>;
+  message?: string | null;
+  error?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  asOf?: string | null;
+}
+
+export interface BackfillStatus {
+  running: boolean;
+  cancelling?: boolean;
+  phase: string;
+  progress: {
+    done: number;
+    total: number;
+    unit?: string;
+    currentDate?: string;
+  };
+  message?: string | null;
+  error?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  job?: BackfillJob | null;
+  lastRun?: BackfillRunSummary | null;
+  limits?: {
+    minDate: string;
+    maxDailyCount: number;
+    afterClose: string;
+  };
+  hasHistory?: boolean;
+  asOf?: string | null;
+  dailyBars?: number | null;
 }
 
 export interface AppInfo {
@@ -676,6 +772,12 @@ export interface AppApi {
   openDataFolder(): Promise<{ ok: boolean; error?: string }>;
   notify: {
     show(payload: { title: string; body: string }): Promise<{ shown: boolean; supported: boolean; error?: string }>;
+  };
+  snapshotWatch: {
+    get(): Promise<{ available: boolean; enabled: boolean; dueEnabled: boolean }>;
+    set(enabled: boolean): Promise<{ available: boolean; enabled: boolean; dueEnabled: boolean }>;
+    setDue(enabled: boolean): Promise<{ available: boolean; enabled: boolean; dueEnabled: boolean }>;
+    onOpenResearch(callback: () => void): () => void;
   };
   llm: {
     getConfig(): Promise<LlmConfig>;
