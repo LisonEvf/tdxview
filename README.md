@@ -2,7 +2,7 @@
   <img src="app/build/icon.png" width="88" alt="TDXView icon" />
   <h1>TDXView</h1>
   <p><strong>A 股本地行情与因子研究工作台</strong></p>
-  <p>TradingView 风格图表 · Microsoft Qlib Alpha158 · 因子轮动 · 自动研究 · AI 因子研究员 · 本地回测</p>
+<p>TradingView 风格图表 · Microsoft Qlib Alpha158 · 因子轮动 · 自动研究 · AI 因子研究 Agent 团队 · 本地回测</p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Platform: Windows 10/11 x64" />
@@ -17,11 +17,11 @@
 
 ## 把 A 股行情与因子研究，装进一张桌面
 
-**TDXView** 是一款本地优先的 A 股量化研究桌面应用：把看盘、画图、因子评价、因子轮动、自动研究、策略回测，以及一个能调用本地数据的 AI 因子研究员，收进同一个 Windows 客户端。
+**TDXView** 是一款本地优先的 A 股量化研究桌面应用：把看盘、画图、因子评价、因子轮动、自动研究、策略回测，以及一个能调用本地数据的 LLM 多 Agent 研究团队，收进同一个 Windows 客户端。
 
 不用搭服务器，不用开浏览器标签页，也不用来回导出 CSV。历史行情从本机 Parquet 仓库经 DuckDB 直接读取，界面与 Python worker 通过 stdin/stdout 交换 JSON；默认离线可用，网络能力全部是显式可选。
 
-| 5,583 只标的 | 725 个交易日 | 158 个 Alpha158 因子 | 9 个图表周期 | 8 个 AI 只读工具 | 0 个本地服务端口 |
+| 5,583 只标的 | 725 个交易日 | 158 个 Alpha158 因子 | 9 个图表周期 | 4 个 LLM 角色 / 9 个只读工具 | 0 个本地服务端口 |
 |:---:|:---:|:---:|:---:|:---:|:---:|
 | 日线 + 240 点/日分钟线 | 2023-12-21 → 2026-12-18 | Qlib 0.9.7 原始定义 | 含最新交易日分时 | 全部读本机数据 | 生产运行不开服务器 |
 
@@ -30,7 +30,7 @@
 - **一间桌面上的因子研究室。** 图表、因子库、因子评价、轮动、自动研究、回测不再各自为战：看到一个因子，就能看它的历史 IC、当前截面排名，再把它放进组合里验证。
 - **158 个 Alpha158 因子，不用先装 Qlib。** 完整日频原始特征定义 + Qlib 表达式 + 中文说明；用 NumPy / Pandas 在本地数据上计算，不依赖 Qlib 运行时。
 - **回测有「错位」，研究有闸门。** 因子轮动只用截止日之前已知的 IC；自动研究强制训练 / 验证 / 留出隔离和扣费留出回测，失败原因也留档。
-- **AI 负责提问，证据来自本地。** 可选接入 OpenAI 兼容模型；它只能调用 8 个本地只读工具，每个数字都能回看工具调用轨迹。
+- **LLM 团队负责分工和质疑，证据来自本地。** 可选接入 OpenAI 兼容模型；负责人、因子侦探、验证工程师、红队各有独立上下文与只读工具预算，每个数字都能回看是哪个角色、哪次工具调用取得的。
 - **本地优先，边界透明。** 渲染进程沙箱 + `connect-src 'none'`，生产运行不监听端口；实时行情与 LLM 出站均由你主动开启。
 - **可选实时行情，不污染研究。** 顶部一键切到 TDX 上游实时 overlay：当前标的、自选与图表约 15 秒刷新，失败明确回退本地快照。
 
@@ -75,9 +75,9 @@ IC / ICIR 不是常数。**因子轮动**把一组候选因子的日度 RankIC �
 
 **自动研究**是确定性的研究引擎，不依赖 LLM：训练窗决定单因子方向并生成等权 rank 组合，验证窗做筛选与去冗余，留出窗只做最终闸门与扣费回测。训练 / 验证 / 留出之间强制 purge，避免标签窗口重叠；每项 check 的数值、阈值与通过情况都可见，所有候选（包括失败项）都会写入研究台账。相同快照 + 参数再次运行会复用结果，不重复计 trial。
 
-> 默认 `2026-12-18` 快照跑一轮：**37 个候选、0 个通过闸门**。系统没有为了「出结果」降低门槛；每个失败原因都留在台账里。我们更愿意给你一份诚实的空结果，而不是一份好看的研究。
+> 用 `rd_hfq_pit_amount_v1` 口径重跑默认 `2026-12-18` 快照：**37 个候选、7 个通过自动闸门（5 个单因子 + 2 个组合）**。这只是内置自动闸门通过，不是人工验收，更不是可交易信号；该快照的留出窗已被这次自动轮次查看，不能再当独立留出。每个失败原因都留在台账里。
 
-![自动研究：37 个候选、0 个通过闸门；时间切分与失败原因全部留档](docs/screenshots/auto-research.png)
+![自动研究：旧口径截图，37 个候选、0 个通过闸门；当前自动闸门结果见正文](docs/screenshots/auto-research.png)
 
 <details>
 <summary>看一条候选的逐项闸门与留出回测</summary>
@@ -86,20 +86,46 @@ IC / ICIR 不是常数。**因子轮动**把一组候选因子的日度 RankIC �
 
 </details>
 
-## AI 因子研究员（可选）
+### 一键自动决策：从「挖因子」到「用因子」只点一次
+
+自动研究页左侧新增「一键自动决策」按钮。一次触发会顺序完成：
+
+1. **挖因子**：用当前候选池与参数运行一轮自动研究（同一快照+参数会复用既有轮次）；
+2. **筛方向**：只取通过自动闸门的候选中的**正向成员**送入因子轮动；负向因子不会被偷偷翻成正向使用，没有正向成员时会明确停在「暂不启用」；
+3. **用因子**：自动按同一持有期 / Top 多头比例 / 成本 / 窗口运行错位轮动，取最新调仓期（IC cutoff 滞后 2 日）实际选中的因子；
+4. **给结论**：在页面顶部弹出 `use` / `cash` / `observe` / `blocked` 四类明确决策之一，并列出挖因子结果、送轮动因子、选中因子（含滚动 ICIR）、历史超额/最大回撤与下一次重算条件。
+
+![一键自动决策：一次触发完成研究、轮动与明确结论](docs/screenshots/auto-decision.png)
+
+它仍使用 legacy auto 研究轮次（已看过留出，不是严格 G4），只产出研究决策，不自动下单、不生成个股持仓；G0b 未 ready 与退市/停牌/历史 ST/完整交易约束缺口会直接写在决策卡上。需要严格留出时仍用 P2 批次。
+
+### 严格研究批次（P2）：先预筛，再冻结，最后只揭一次留出
+
+自动研究（legacy auto）看过的留出不能再用。严格面板把流程拆成不可跳过的三步：**screen（只用训练 + 验证）→ freeze（冻结候选与参数）→ reveal（只揭一次当前快照的留出）**；同一快照第二次 reveal 会被 `HOLDOUT_CONSUMED` 拒绝，所有事件追加写入带哈希链的证据台账。
+
+![严格研究批次：预筛、冻结、留出消费警告与候选约束诊断](docs/screenshots/strict-p2.png)
+
+- **默认统计闸门**：训练/验证 IC、ICIR、覆盖率、扣费 Top 多头超额，以及验证窗 block bootstrap 5% 下界 > 0、全体候选 HAC p 的 BH q ≤ 0.10、去冗余。DSR、CSCV PBO、短样本 CPCV 都只是诊断，不进入 gate。
+- **可交易性约束**：按板块标准比例估算涨停买 / 跌停卖候选；提供 entry 受限、exit 跌停顺延、跌停再跌一档压力等影子诊断并可勾选 `requireTradability` 纳入正式 gate。当前 `G0b` 仍显示未就绪：退市历史、PIT ST、历史行业与完整交易约束缺失；规则未知的 ST/退 行在约束回测中保守剔除，默认正式 gate 不启用该可选门槛。
+- **人工假设卡与失败记忆**：假设卡只能预注册，复核结论只能追加（`still_open` / `supported` / `falsified` / `inconclusive`）；到期的卡会在面板提示，可由后台 watcher 发系统通知。每轮严格批次可带 `hypothesisId` 追溯，失败/尝试记忆也回带该 ID。
+- **后台提醒**：Electron 主进程只读轮询快照 `asOf`；新快照或到期假设卡可发系统通知（可在设置页分别开关），点击通知聚焦主窗口并打开自动研究面板。它不自动运行 screen/freeze/reveal，也不消费留出。
+
+## AI 因子研究 Agent 团队（可选）
 
 接入**任意 OpenAI 兼容 Chat Completions 服务**（内置 DeepSeek、OpenAI、Moonshot Kimi、智谱 GLM 预设，也可添加自定义或本地网关）。不配置 API Key 时，应用不会发出任何 LLM 请求。
 
-它不只是聊天：模型可以调用 **8 个本地只读工具**——`search_factors`、`get_factor_detail`、`run_factor_rotation`、`run_factor_backtest`、`get_symbol_factor_snapshot`、`get_factor_series`、`get_universe_ranking`、`search_symbols`——先取证，再回答。工具调用、参数与结果摘要会显示在对话旁，最多 7 轮模型调用；所有行情、因子与回测计算仍在本机 worker 完成。
+它不是单个聊天机器人，而是一个 **LLM 多 Agent 团队**：研究负责人先分派任务 → 因子侦探检索 158 个 Alpha158 与已登记自研因子 → 验证工程师用本地工具查 IC/ICIR、回测和轮动 → 反方审稿人检查口径、过拟合与证据缺口 → 负责人综合成“结论 / 团队依据 / 风险与限制 / 你现在应该做什么”。每个角色有独立上下文、工具子集与调用预算，界面逐角色展示工具参数、结果摘要和判决。
+
+团队有 **9 个本地只读工具**——`search_factors`、`get_factor_detail`、`run_factor_rotation`、`run_factor_backtest`、`get_symbol_factor_snapshot`、`get_factor_series`、`get_universe_ranking`、`search_symbols`、`get_research_state`——先取证，再回答。所有行情、因子与回测计算仍在本机 worker 完成。
 
 - 多提供商管理：每个提供商独立保存 Base URL、模型列表与 API Key；支持获取可用模型（`GET /models`）、测试连接与切换当前模型。
 - API Key 只写不回显：界面只显示脱敏预览，系统 `safeStorage` 可用时加密保存；Key 由主进程使用，不进入渲染层、不写日志。网络请求只从 Electron main 发往你配置的服务。
 - 工具只有只读能力：没有 shell、文件系统、任意 HTTP 或下单工具。你的问题与工具返回摘要会发给所选 LLM 服务商，请不要在提问里放入敏感信息。
 
-| AI 因子研究员 | 模型提供商设置 |
+| AI 因子研究 Agent 团队 | 模型提供商设置 |
 |:---:|:---:|
-| ![AI 因子研究员：调用本地 search_factors 工具取证后回答](docs/screenshots/ai-agent.png) | ![模型提供商设置：多提供商、只写 Key、模型发现与切换](docs/screenshots/llm-provider-settings.png) |
-| 先调用本地工具取证，再组织回答 | 多提供商、只写 API Key 与模型发现 |
+| ![AI 因子研究 Agent 团队：负责人分派、侦探检索、验证取证、红队审查](docs/screenshots/ai-agent.png) | ![模型提供商设置：多提供商、只写 Key、模型发现与切换](docs/screenshots/llm-provider-settings.png) |
+| 多角色协作，逐角色展示工具证据与红队判决 | 多提供商、只写 API Key 与模型发现 |
 
 ## 可选实时行情
 
@@ -135,11 +161,17 @@ IC / ICIR 不是常数。**因子轮动**把一组候选因子的日度 RankIC �
 
 **环境**：Windows 10/11 x64 · Node.js ≥ 22.12 · Python 3.12，且 Python 环境有 `duckdb`、`numpy`、`pandas`。
 
-**先准备行情仓库。** 仓库约 4.5 GiB，不随 Git 分发。默认放在 `data/warehouse/2026_12_parquet/`，也可以用环境变量指向另一套同结构仓库：
+**准备行情仓库（完整历史约 4.5 GiB，不随 Git 分发）。** 默认放在 `data/warehouse/2026_12_parquet/`，也可以用环境变量指向另一套同结构仓库：
 
 ```powershell
 $env:TDXVIEW_WAREHOUSE_ROOT = "D:\tdxdata\2026_12_parquet"
 ```
+
+**没有仓库也能启动。** 应用会进入「本地还没有历史行情」空态；可在设置里开启「收盘自动落库」
+或点击「立即落库最新收盘日」，从最新收盘日开始逐日累积（不会回补历史）。要立刻做因子评价
+与回测，可打开设置页的「历史回补（选择范围）」：选起止日期、日线 / 分钟线、全市场 / 仅自选，
+只补缺失日期；也可以直接放置一份完整仓库。详见 [docs/RUNTIME_INGEST.md](docs/RUNTIME_INGEST.md)
+与 [docs/BACKFILL.md](docs/BACKFILL.md)。
 
 仓库目录、字段与聚合视图见 [docs/DATA.md](docs/DATA.md) 与 [schema/](schema/)。
 
@@ -163,7 +195,8 @@ npm start
 
 ## 数据、架构与安全
 
-历史仓库为**静态本地快照**，最新交易日 **2026-12-18**；界面右上角的「本地快照 · 2026-12-18」就是数据截至日。
+随仓库分发的基准快照最新交易日为 **2026-12-18**；界面右上角的「本地快照 · 2026-12-18」就是数据截至日。
+显式开启「收盘自动落库」后，worker 会在收盘后把最新一个已收盘交易日写入同一个仓库，`asOf` 随之前进。
 
 | 数据 | 规模 |
 |---|---:|
@@ -180,16 +213,16 @@ React 19 + TypeScript + lightweight-charts（沙箱渲染进程）
 Electron main — 白名单 IPC · 窗口 / 对话框 / worker 生命周期 · 可选 LLM 代理
         │  stdin / stdout JSON Lines（不是网络，不开端口）
         ▼
-Python worker — DuckDB read_parquet · Qlib Alpha158 · 因子评价 · 回测 · 自动研究
+Python worker — DuckDB read_parquet · Qlib Alpha158 · 因子评价 · 回测 · 自动研究 · 可选收盘落库
         │
         ▼
-data/warehouse/2026_12_parquet（只读历史仓库）
+data/warehouse/2026_12_parquet（历史仓库；默认查询只读，显式开启收盘落库后按日追加）
 ```
 
 - 渲染进程 `sandbox: true`、`contextIsolation: true`、`nodeIntegration: false`；生产 CSP 为 `connect-src 'none'`，页面没有直接联网能力。
 - 生产运行不启动 HTTP / TCP 服务、不监听端口；历史查询只走 stdin/stdout JSON Lines。
-- 仅有两条可选出站：**实时行情**（worker 直连 TDX 上游 TCP）与 **AI 研究**（主进程访问你配置的 OpenAI 兼容服务）。两者默认关闭，且只有你主动开启 / 发起对话后才会发生。
-- 历史仓库只读。可写内容仅限本机 `userData` 下的因子缓存、研究台账、LLM 配置，以及渲染层 `localStorage` 和你主动保存的 PNG / CSV。
+- 可选出站只有这几类：**实时行情**（worker 直连 TDX 上游 TCP，只显示）、**收盘自动落库 / 历史回补**（worker 主动拉取最新已收盘交易日或用户选定的历史范围并写入本地仓库）与 **AI 研究**（主进程访问你配置的 OpenAI 兼容服务）。全部默认关闭，只有你主动开启 / 发起后才会发生。
+- 历史仓库默认只读。只有显式开启「收盘自动落库」或点击「立即落库最新收盘日」时，worker 才会写 canonical Parquet（按日原子替换、校验后刷新视图）；其余可写内容仅限本机 `userData` 下的因子缓存、研究台账、LLM 配置，以及渲染层 `localStorage` 和你主动保存的 PNG / CSV。
 
 更多进程、协议与安全细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
@@ -202,16 +235,20 @@ data/warehouse/2026_12_parquet（只读历史仓库）
 | [内置 Qlib Alpha158 因子库](docs/FACTOR_LIBRARY.md) | 158 个因子的公式、评价口径与策略测试定义 |
 | [Qlib 表达式图层](docs/EXPRESSIONS.md) | 语法、30+ 算子、三种叠加方式与限制 |
 | [图表工作区、画图与预警](docs/CHART_AND_ALERTS.md) | 指标、坐标、复权、对比、画图、四宫格、回放与预警 |
-| [因子轮动与 AI 因子研究员](docs/AGENT_AND_ROTATION.md) | 滚动 IC / ICIR、错位回测、Agent 工具与模型设置 |
+| [因子轮动与 AI 因子研究 Agent 团队](docs/AGENT_AND_ROTATION.md) | 滚动 IC / ICIR、错位回测、4 个 LLM 角色与 9 个只读工具、模型设置 |
 | [自动研究](docs/AUTO_RESEARCH.md) | 时间切分、候选生成、硬闸门、留出回测与研究台账 |
+| [严格研究批次 P2](docs/factor_mining/P2_STRICT_RESEARCH.md) | screen/freeze/reveal、统计闸门、证据台账、G0b、约束诊断与假设卡 |
+| [自研因子挖掘指导手册](docs/FACTOR_MINING_MANUAL.md) | 因子挖掘方法论、G0–G5 验收、信号契约、规范守则与首批候选假设 |
 | [实时行情（可选）](docs/LIVE_MARKET.md) | 开关、覆盖范围、协议、字段与已知限制 |
+| [收盘自动落库（运行时）](docs/RUNTIME_INGEST.md) | 空仓库启动、收盘调度、写入的数据集、断点与边界 |
+| [历史回补（选择范围）](docs/BACKFILL.md) | 日期范围 / 日线分钟线 / 全市场或自选、推导快照、幂等与耗时 |
 | [导航盘点与收敛](docs/NAVIGATION.md) | 去重前后的入口清单、单一导航注册表与复测断言 |
 
 ## 边界与风险
 
-- **它不是实时交易终端。** 默认只有截至快照日的历史数据；可选实时行情只用于显示，不写回仓库，也不参与因子和回测。上游为第三方通达信兼容主站，可能延迟或中断。
-- **所有结果都是历史研究。** 因子评价与回测使用「最新交易日成交额前 N 只」的固定样本池，存在幸存者偏差；因子基于未复权日线，未建模停牌、涨跌停与 ST；成本为固定 bp 假设，不含冲击成本与容量约束；候选因子、窗口与参数由人选择，存在过拟合风险。历史结果不代表未来收益。
-- **自动研究不是自动赚钱。** `validated` 只是研究候选，不会自动进入轮动 / 策略池，更不会自动下单；当前默认快照的 0 个通过结果与全部失败原因都可在台账中查看。
+- **它不是实时交易终端。** 默认只有截至快照日的历史数据；可选实时行情只用于显示，不写回仓库，也不参与因子和回测。显式开启的收盘自动落库只写已收盘的最新交易日，每次一个交易日；历史缺口要在设置页「历史回补（选择范围）」里手动选择范围补齐。上游为第三方通达信兼容主站，可能延迟或中断。
+- **所有结果都是历史研究。** 因子评价与回测已改用每日成交额前 N 只的历史 PIT 动态样本池与后复权 HFQ 价格（`dataVersion=rd_hfq_pit_amount_v1`）；但仓库只含当前上市标的，退市历史缺失，停牌、历史 ST、历史行业与市值控制仍不完整。涨跌停目前只有板块标准比例近似诊断与可选约束 gate（默认关闭），ST/IPO 规则未知行在约束回测中保守剔除，不能当作 G0b 已补齐。成本为固定 bp 假设、不含冲击成本与容量约束；候选因子、窗口与参数由人选择，存在过拟合风险。历史结果不代表未来收益。
+- **自动研究不是自动赚钱。** `validated` 只是自动闸门通过，不是人工研究候选；它不会自动进入轮动 / 策略池，更不会自动下单。当前默认快照的自动闸门通过与全部失败原因都可在台账中查看。
 - **AI 输出需要复核。** 模型可能犯错，请以工具结果和原始数据为准；第三方 LLM 服务商如何处理输入取决于其政策，不要把敏感信息写进提问。
 - **本项目不连接券商、不下单、不提供投资建议。** 与 TradingView、Microsoft 均无隶属或背书关系。行情仓库需自行准备，不随 Git 分发。
 

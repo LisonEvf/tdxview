@@ -1,14 +1,17 @@
 # 本地行情仓库
 
-TDXView 的历史行情由本机 canonical Parquet 仓库提供，运行时通过 DuckDB `read_parquet` 只读访问：
+TDXView 的历史行情由本机 canonical Parquet 仓库提供，查询时通过 DuckDB `read_parquet` 只读访问。
+唯一的运行时写入者是显式开启的「收盘自动落库」（见 [RUNTIME_INGEST.md](RUNTIME_INGEST.md)）：
 
 ```text
 data/warehouse/2026_12_parquet/
 ```
 
-数据为**静态本地快照**，最新交易日 **2026-12-18**；界面上的「本地快照 · 2026-12-18」表示数据截至日。默认不连接上游。可选实时 overlay 通过 worker 出站连接 TDX 上游 TCP，只用于显示，不写回仓库，也不参与因子与回测，详见 [LIVE_MARKET.md](LIVE_MARKET.md)。
+随仓库分发的基准快照最新交易日为 **2026-12-18**；界面上的「本地快照 · 2026-12-18」表示数据截至日。默认不连接上游。可选实时 overlay 通过 worker 出站连接 TDX 上游 TCP，只用于显示，不写回仓库，也不参与因子与回测，详见 [LIVE_MARKET.md](LIVE_MARKET.md)。另一个独立开关「收盘自动落库」会在 15:30 后写入最新一个已收盘交易日（日线/分钟线/快照/日历/新增标的），每次一个交易日，不会补历史。
 
-> 仓库约 4.5 GiB，不随 Git 分发。运行前请把兼容仓库放到默认路径，或通过 `TDXVIEW_WAREHOUSE_ROOT` 指向它。
+> 完整仓库约 4.5 GiB，不随 Git 分发。可以把兼容仓库放到默认路径，或通过 `TDXVIEW_WAREHOUSE_ROOT` 指向它。
+> 没有仓库也能启动：数据集缺失时用 canonical schema 建零行视图（`health.hasHistory=false`），界面进入空态，
+> 可开启收盘自动落库从最新收盘日开始累积。只靠运行时落库只有采集日起的样本，不能替代完整历史。
 
 路径解析优先级：`TDXVIEW_WAREHOUSE_ROOT` → 开发目录 `../data/warehouse/2026_12_parquet` → 打包资源目录 → 可执行文件相邻目录 → 当前 / 上级目录的 `data/warehouse/2026_12_parquet`。
 
@@ -71,8 +74,9 @@ data/warehouse/2026_12_parquet/
 
 ### 3.4 因子样本池
 
-- `factor_universe(size)` 取最新快照 `amount DESC` 的前 N 只，默认 **300**；`amount` 为 null 的标的排到最后。
-- 样本池基于**最新**成交额，而不是每个历史时点的成交额，因此历史 IC / 回测包含幸存者偏差。所有接口响应与 UI 都带相同口径说明。
+- 自研/Alpha158 的因子研究统一使用 **历史 PIT 动态样本池**（`dataVersion=rd_hfq_pit_amount_v1`）：每个交易日按**当日**成交额取前 N 只，默认 **300**；不再用最新成交额倒推历史样本。成员资格由 `DataService.load_research_panel()` 生成，`factor_universe()` 仅保留为最新快照查询接口。
+- 研究价格使用**后复权（HFQ）**：沿用现有除权链，OHLC 乘后复权因子、成交量反向缩放、成交额不变；由于 HFQ 是前缀稳定的，删掉未来数据不会改变历史复权价。`DataService.load_research_panel()` 先在完整历史上算复权价与标签，再只取当日入池行做横截面评价。
+- 仓库只含当前上市标的，退市历史缺失；仍未建模停牌、涨跌停、ST、行业与市值控制，因此幸存者偏差**未完全消除**。界面与接口必须保留这些警告，不能把 PIT 样本池说成“无偏”。完整规则见 [FACTOR_MINING_MANUAL.md](FACTOR_MINING_MANUAL.md) 与 `FactorService._sample()`。
 
 ### 3.5 读取时聚合视图
 
@@ -91,9 +95,12 @@ data/warehouse/2026_12_parquet/
 ## 4. 更新与校验
 
 - 替换仓库后重启应用即可；`health`、区间端点与因子缓存键会自动使用新的 `asOf`。
+- 运行时落库成功后 worker 会自动重建视图、清空 health / 查询缓存，新 `asOf` 被界面读到后重载数据；
+  因子缓存键包含 `asOf`/`dailyBars`，不会复用旧快照的结果。`ops/runtime_ingest/completed-<date>.json`
+  记录已落库日期，`pending-<date>.json` 表示未完成、下次重试会覆盖同名按日分区。
 - 派生因子缓存在 `userData/factor-cache`。如果修改了同一天的数据但 `asOf` 未变，请清空该目录，或用 `TDXVIEW_CACHE_DIR` 指向新的空目录。
 - 离线维护工具：`python tools/warehouse_admin.py check`、`python tools/verify_history_orders_canonical.py --sample 1000`、`python tools/verify_bar_aggregation.py`、`python tools/ingest_second_ticks.py CN.SH.600000 --date 2026-12-21`。
-- 旧的 C++ Socket 服务、回填与校验脚本归档在 `legacy/`，不参与运行。实时 overlay 使用 `app/worker/opentdx` 的 Python TDX 客户端直接连接上游；它不把实时 bar 写入仓库，因此 `asOf` 不会自动变成今天。新收盘数据需要另行拉取、校验并生成 finalized 快照后替换仓库。
+- 旧的 C++ Socket 服务、回填与校验脚本归档在 `legacy/`，不参与运行。实时 overlay 使用 `app/worker/opentdx` 的 Python TDX 客户端直接连接上游；它不把实时 bar 写入仓库，因此仅开实时时 `asOf` 不会变成今天。新收盘数据可由显式开启的「收盘自动落库」（worker 内的 `IngestService`）写入：收盘后拉取最新已收盘交易日，按 canonical schema 校验并原子写入按日分区，然后刷新视图/`asOf`。
 
 ## 5. 仓库限制
 
